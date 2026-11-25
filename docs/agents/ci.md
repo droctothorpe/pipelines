@@ -2,7 +2,7 @@
 
 `.github/workflows/ci.yml` checks Python 3.11/3.13, schema regeneration,
 packaging, the frontend and offline viewer, and a real disposable Kind deployment
-on stock's Kubernetes matrix (`kindest/node` v1.33.12 and v1.36.1, passed to
+on stock's Kubernetes matrix (`kindest/node` v1.33.12, v1.34.8 and v1.36.1, passed to
 `test/native-deployment.sh` as `KFP_TEST_K8S_VERSION`; keep the list in step with
 stock's `e2e-test-frontend.yml` and `kfp-sdk-client-tests.yml`). A third leg runs the
 newest Kubernetes on the previous Argo minor (`KFP_ARGO_VERSION`, read by `deploy.py`
