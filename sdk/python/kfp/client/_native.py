@@ -383,11 +383,22 @@ class NativeBackend:
             parameters[name] = value
         if run.service_account:
             spec['serviceAccountName'] = run.service_account
-        if run.plugins_input:
-            raise NotImplementedError(
-                'Backend plugin inputs require a native plugin implementation; they cannot be silently ignored.'
-            )
         return manifest, spec, parameters
+
+    def _bind_plugins(self, spec, namespace, plugins_input, display_name):
+        """Stock enabled a configured plugin for every run unless the input
+        disabled it; the annotation and hooks carry that decision."""
+        from kfp.client._plugins import bind_plugins, warn_if_tasks_untracked
+
+        annotations, hooks = bind_plugins(
+            lambda name: self._config_map(namespace, name),
+            plugins_input,
+            namespace,
+        )
+        if hooks:
+            spec['hooks'] = hooks
+            warn_if_tasks_untracked(spec, display_name)
+        return annotations
 
     def _config_map(self, namespace, name):
         return self.transport.request(
@@ -476,7 +487,10 @@ class NativeBackend:
                     update_time=timestamp(status['finishedAt']), state=state
                 )
             )
+        from kfp.client._plugins import plugins_output
+
         return models.V2Run(
+            plugins_output=plugins_output(resource, models),
             tasks=details,
             task_count=len(details) if details is not None else None,
             run_id=metadata['uid'],
@@ -584,6 +598,11 @@ class NativeBackend:
             annotations[TEMPLATE] = manifest['metadata']['name']
         if root:
             annotations['pipelines.kubeflow.org/pipeline-root'] = root
+        annotations.update(
+            self._bind_plugins(
+                spec, namespace, run.plugins_input, run.display_name
+            )
+        )
         prefix = (
             re.sub('[^a-z0-9-]', '-', run.display_name.lower()).strip('-')[:48]
             or 'run'
@@ -1297,6 +1316,14 @@ class NativeBackend:
             workflow_annotations['pipelines.kubeflow.org/pipeline-root'] = root
         if manifest.get('metadata', {}).get('uid'):
             workflow_annotations[TEMPLATE] = manifest['metadata']['name']
+        workflow_annotations.update(
+            self._bind_plugins(
+                workflow,
+                namespace,
+                recurring_run.plugins_input,
+                recurring_run.display_name,
+            )
+        )
         semaphore = None
         if configuration['max_concurrency'] > 1:
             semaphore = {

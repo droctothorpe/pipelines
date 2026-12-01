@@ -31,6 +31,7 @@ import { formatDateString } from 'src/lib/UiUtils';
 import { useNativeUi } from 'src/lib/NativeUiContext';
 import { useInventory } from 'src/lib/NativeQueries';
 import { ARTIFACT_ROOT, bindArtifactRoot } from 'src/lib/NativeArtifacts';
+import { bindPlugins } from 'src/lib/NativePlugins';
 import {
   createResource,
   submitRun,
@@ -321,6 +322,7 @@ export function NativeNewRun() {
       const chosen = experiment || (await defaultExperiment());
       if (recurring) {
         const artifactRoot = await bindArtifactRoot(namespace, version, selectedRoot);
+        const plugins = await bindPlugins(namespace);
         const labels = {
           ...version.metadata.labels,
           ...(version.metadata.uid
@@ -344,6 +346,7 @@ export function NativeNewRun() {
               },
               annotations: {
                 ...artifactRoot.annotations,
+                ...plugins.annotations,
                 ...parameterAnnotations(version, values),
                 'pipelines.kubeflow.org/storage-state': 'AVAILABLE',
                 'pipelines.kubeflow.org/workflow-template': version.metadata.name,
@@ -351,6 +354,7 @@ export function NativeNewRun() {
             },
             workflowSpec: {
               ...artifactRoot.spec,
+              ...(Object.keys(plugins.hooks).length ? { hooks: plugins.hooks } : {}),
               ...(version.spec?.synchronization
                 ? { synchronization: structuredClone(version.spec.synchronization) }
                 : {}),

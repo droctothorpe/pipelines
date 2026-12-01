@@ -597,3 +597,87 @@ def test_returned_artifact_without_uri_merges_into_the_assigned_one(
     assert recorded['uri'] == 's3://bucket/test/test/Output'
     assert recorded['metadata'] == {'data': 123}
     assert json.loads(metadata_path.read_text())['uri'] == recorded['uri']
+
+
+def test_bridge_runs_the_task_plugin_hooks_around_the_function(
+    tmp_path, monkeypatch
+):
+    """Plugins: with KFP_PLUGINS set, the bridge opens a nested MLflow run,
+    hands MLFLOW_* to the user function, logs the task's inputs and scalar
+    metrics, and closes the run with the task's status."""
+    from kfp import dsl
+    from kfp.dsl import argo_plugins
+    from kfp.dsl.argo_plugins_test import FakeMLflow
+
+    server = FakeMLflow()
+    try:
+        config = {
+            'endpoint': server.endpoint,
+            'settings': {'authType': 'none', 'injectUserEnvVars': True},
+        }
+        run = {'uid': 'wf-1', 'namespace': 'ns', 'display_name': 'nightly'}
+        parent = argo_plugins.start(config, run, str(tmp_path / 'hook'))
+        monkeypatch.setenv('KFP_PLUGINS', json.dumps({'mlflow': config}))
+        for key, value in [
+            ('KFP_ARGO_RUN_UID', 'wf-1'),
+            ('KFP_ARGO_NODE_ID', 'pod'),
+            ('KFP_ARGO_NODE_NAME', 'wf-1.for-loop-2(0:1).train(0)'),
+            ('KFP_ARGO_NAMESPACE', 'ns'),
+        ]:
+            monkeypatch.setenv(key, value)
+        seen = {}
+
+        def train(lr: float, metrics: dsl.Output[dsl.Metrics]) -> str:
+            import os
+
+            seen['run_id'] = os.environ.get('MLFLOW_RUN_ID')
+            metrics.log_metric('accuracy', 0.9)
+            return 'done'
+
+        contract = {
+            'schema': argo_runtime.SCHEMA,
+            'outputDirectory': str(tmp_path),
+            'inputs': {'lr': {'type': 'Float'}},
+            'outputs': {
+                'Output': {'type': 'String', 'path': str(tmp_path / 'Output')},
+                'metrics': {
+                    'type': 'system.Metrics@0.0.1',
+                    'path': str(tmp_path / 'metrics'),
+                    'metadataPath': str(tmp_path / 'metrics-meta.json'),
+                    'uri': 's3://bucket/{run}/{task}/metrics',
+                },
+            },
+        }
+        argo_runtime.execute(train, contract, [{'name': 'lr', 'value': '0.1'}])
+        nested = [
+            r for r in server.runs.values() if r['info']['run_name'] == 'train'
+        ]
+        assert len(nested) == 1
+        (nested,) = nested
+        tags = {t['key']: t['value'] for t in nested['data']['tags']}
+        assert tags['mlflow.parentRunId'] == parent['root_run_id']
+        assert seen['run_id'] == nested['info']['run_id']
+        assert nested['info']['status'] == 'FINISHED'
+        (batch,) = server.batches
+        assert [(m['key'], m['value']) for m in batch['metrics']] == [
+            ('accuracy', 0.9)
+        ]
+        assert [(p['key'], p['value']) for p in batch['params']] == [
+            ('lr', '0.1')
+        ]
+
+        def crash(lr: float) -> str:
+            raise ValueError('boom')
+
+        contract['outputs'] = {
+            'Output': {'type': 'String', 'path': str(tmp_path / 'Output2')}
+        }
+        monkeypatch.setenv('KFP_ARGO_NODE_NAME', 'wf-1.crash')
+        with pytest.raises(ValueError, match='boom'):
+            argo_runtime.execute(crash, contract, [{'name': 'lr', 'value': '0.1'}])
+        failed = next(
+            r for r in server.runs.values() if r['info']['run_name'] == 'crash'
+        )
+        assert failed['info']['status'] == 'FAILED'
+    finally:
+        server.shutdown()

@@ -32,6 +32,13 @@ def portable_command(command, artifact_previews=True):
             'sys.modules[_preview.__name__]=_preview;'
             f"exec(compile(zlib.decompress(base64.b64decode({preview!r})), '<kfp-native-preview>', 'exec'),_preview.__dict__);"
         )
+    plugins = Path(argo_runtime.__file__).with_name('argo_plugins.py').read_bytes()
+    plugins = base64.b64encode(zlib.compress(plugins)).decode('ascii')
+    bootstrap += (
+        "import sys,types;_plugins=types.ModuleType('_kfp_native_plugins');"
+        'sys.modules[_plugins.__name__]=_plugins;'
+        f"exec(compile(zlib.decompress(base64.b64decode({plugins!r})), '<kfp-native-plugins>', 'exec'),_plugins.__dict__);"
+    )
     bootstrap += (
         f'exec(compile(zlib.decompress(base64.b64decode({encoded!r})), '
         "'<kfp-native-runtime>', 'exec'))"

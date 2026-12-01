@@ -27,6 +27,10 @@ vi.mock('src/lib/NativeArtifacts', async (original) => ({
   ...(await original<typeof import('src/lib/NativeArtifacts')>()),
   bindArtifactRoot: vi.fn(async () => ({ annotations: {}, spec: {} })),
 }));
+vi.mock('src/lib/NativePlugins', async (original) => ({
+  ...(await original<typeof import('src/lib/NativePlugins')>()),
+  bindPlugins: vi.fn(async () => ({ annotations: {}, hooks: {} })),
+}));
 vi.mock('src/lib/NativeUi', async (original) => ({
   ...(await original<typeof import('src/lib/NativeUi')>()),
   getUiRun: vi.fn(),

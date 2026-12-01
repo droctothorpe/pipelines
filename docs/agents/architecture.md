@@ -20,6 +20,14 @@ API definitions and old pipeline IR builder.
 Artifacts are key-only; Argo's namespace repository chain places them, the
 submitter binds that bucket into the run, and the runtime checks the binding.
 
+Run plugins follow the same shape: the submitter (client or UI) resolves
+`plugins.mlflow` from the namespace's `kfp-launcher` ConfigMap into the
+`pipelines.kubeflow.org/plugins` annotation and two Argo workflow hooks; the
+hooks run the shared `kfp-plugins` WorkflowTemplate the deployment installs; the
+compiled workflow-level pod patch turns the annotation into `KFP_PLUGINS` env for
+every pod; and the bridge does the per-task MLflow work (`dsl/argo_plugins.py`,
+stdlib only, embedded like the runtime).
+
 The browser reads Kubernetes ConfigMaps for experiments and Argo resources for
 versions, runs and schedules. Argo Server provides hydrated/offloaded status and
 archive/artifact access. UID is run identity. Cache metadata retains the original

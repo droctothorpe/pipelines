@@ -52,7 +52,8 @@ export function componentNodeViews(run: ArgoWorkflow) {
       failures.set(owner, node.message);
   }
   return nodes
-    .filter((node) => !owners.has(node.id))
+    // Workflow hook nodes run plugin steps, not pipeline tasks.
+    .filter((node) => !owners.has(node.id) && !String(node.name || '').includes('.hooks.'))
     .map((node) =>
       wrappers.has(node.id)
         ? {

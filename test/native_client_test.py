@@ -1491,3 +1491,236 @@ def test_experiment_names_are_unique_per_namespace(native_api):
         ).experiment_id
         == first.experiment_id
     )
+
+
+LAUNCHER_MLFLOW = {
+    'metadata': {'name': 'kfp-launcher', 'resourceVersion': '1'},
+    'data': {
+        'plugins.mlflow': json.dumps(
+            {
+                'endpoint': 'http://mlflow.team:5000',
+                'timeout': '20s',
+                'settings': {'authType': 'none', 'injectUserEnvVars': True},
+            }
+        )
+    },
+}
+
+
+def _hook_node(workflow, phase='Succeeded', outputs=None):
+    name = workflow['metadata']['name']
+    workflow.setdefault('status', {})['nodes'] = {
+        name: {'id': name, 'name': name, 'type': 'DAG', 'phase': phase},
+        name + '-hook': {
+            'id': name + '-hook',
+            'name': f'{name}.hooks.kfp-plugins-start',
+            'type': 'Pod',
+            'phase': phase,
+            'templateRef': {'name': 'kfp-plugins', 'template': 'kfp-plugins-start'},
+            'outputs': {
+                'parameters': [
+                    {'name': key, 'value': value}
+                    for key, value in (outputs or {}).items()
+                ]
+            },
+        },
+    }
+
+
+def test_plugins_bind_from_the_namespace_launcher_config(
+    native_api, native_store
+):
+    """Plugins: a configured namespace tracks every run in MLflow unless the
+    input disables it; the run carries the resolved configuration and the two
+    hooks, and get_run reports stock's plugins_output from the start hook."""
+    from kfp.compiler import argo_plugins
+
+    native_store['maps']['kfp-launcher'] = copy.deepcopy(LAUNCHER_MLFLOW)
+    client, _, requests_seen = native_api
+    result = client.create_run_from_pipeline_func(
+        stock_program,
+        arguments={'value': 'hello'},
+        run_name='tracked',
+        namespace='team',
+        plugins_input={'mlflow': {'experiment_name': 'team-models'}},
+    )
+    submitted = next(
+        options['json']['workflow']
+        for method, path, options in requests_seen
+        if method == 'POST' and path == '/argo/api/v1/workflows/team'
+    )
+    payload = json.loads(
+        submitted['metadata']['annotations']['pipelines.kubeflow.org/plugins']
+    )
+    assert payload == {
+        'mlflow': {
+            'endpoint': 'http://mlflow.team:5000',
+            'timeout': '20s',
+            'settings': {
+                'authType': 'none',
+                'injectUserEnvVars': True,
+                'workspacesEnabled': False,
+            },
+            'env': [],
+            'experiment_name': 'team-models',
+        }
+    }
+    assert submitted['spec']['hooks'] == argo_plugins.hooks()
+    assert 'KFP_PLUGINS' in submitted['spec']['podSpecPatch']
+    stored = native_store['workflows'][result.run_id]
+    _hook_node(
+        stored,
+        outputs={
+            'experiment_id': '7',
+            'experiment_name': 'team-models',
+            'root_run_id': 'abc',
+            'run_url': 'http://mlflow.team:5000/#/experiments/7/runs/abc',
+        },
+    )
+    run = client.get_run(result.run_id)
+    output = run.plugins_output['mlflow']
+    assert output.state == 'PLUGIN_SUCCEEDED'
+    assert {k: v.value for k, v in output.entries.items()} == {
+        'experiment_id': '7',
+        'experiment_name': 'team-models',
+        'root_run_id': 'abc',
+        'run_url': 'http://mlflow.team:5000/#/experiments/7/runs/abc',
+    }
+    assert output.entries['run_url'].render_type == 'URL'
+    assert all('.hooks.' not in (task.name or '') for task in run.tasks)
+    assert run.task_count == len(run.tasks) == 1
+
+
+def test_plugins_disabled_or_unconfigured(native_api, native_store):
+    client, _, requests_seen = native_api
+    # No namespace configuration and no input: an ordinary run.
+    client.create_run_from_pipeline_func(
+        stock_program, arguments={'value': 'x'}, run_name='plain', namespace='team'
+    )
+    plain = requests_seen[-1][2]['json']['workflow']
+    assert 'pipelines.kubeflow.org/plugins' not in plain['metadata']['annotations']
+    assert 'hooks' not in plain['spec']
+    assert client.get_run(plain['metadata']['uid']).plugins_output is None
+    # Input for an unconfigured plugin is an error, as stock failed run creation.
+    with pytest.raises(server_api.ApiException, match='not configured'):
+        client.create_run_from_pipeline_func(
+            stock_program,
+            arguments={'value': 'x'},
+            run_name='wanted',
+            namespace='team',
+            plugins_input={'mlflow': {'experiment_name': 'e'}},
+        )
+    native_store['maps']['kfp-launcher'] = copy.deepcopy(LAUNCHER_MLFLOW)
+    client.create_run_from_pipeline_func(
+        stock_program,
+        arguments={'value': 'x'},
+        run_name='opted out',
+        namespace='team',
+        plugins_input={'mlflow': {'disabled': True}},
+    )
+    opted_out = requests_seen[-1][2]['json']['workflow']
+    assert 'pipelines.kubeflow.org/plugins' not in opted_out['metadata']['annotations']
+    assert 'hooks' not in opted_out['spec']
+    with pytest.raises(server_api.ApiException, match='Unsupported plugins_input'):
+        client.create_run_from_pipeline_func(
+            stock_program,
+            arguments={'value': 'x'},
+            run_name='typo',
+            namespace='team',
+            plugins_input={'mlflow': {'experiment': 'e'}},
+        )
+
+
+def test_plugins_credentials_reference_the_fixed_secret(native_api, native_store):
+    launcher = copy.deepcopy(LAUNCHER_MLFLOW)
+    launcher['data']['plugins.mlflow'] = json.dumps(
+        {
+            'endpoint': 'https://mlflow.example',
+            'tls': {'insecureSkipVerify': True},
+            'settings': {
+                'authType': 'basic-auth',
+                'credentialSecretRef': {
+                    'usernameKey': 'username',
+                    'passwordKey': 'password',
+                },
+            },
+        }
+    )
+    native_store['maps']['kfp-launcher'] = launcher
+    client, _, requests_seen = native_api
+    client.create_run_from_pipeline_func(
+        stock_program, arguments={'value': 'x'}, run_name='basic', namespace='team'
+    )
+    payload = json.loads(
+        requests_seen[-1][2]['json']['workflow']['metadata']['annotations'][
+            'pipelines.kubeflow.org/plugins'
+        ]
+    )['mlflow']
+    assert payload['tls'] == {'insecureSkipVerify': True}
+    assert payload['env'] == [
+        {
+            'name': 'MLFLOW_TRACKING_USERNAME',
+            'valueFrom': {
+                'secretKeyRef': {'name': 'kfp-mlflow-credentials', 'key': 'username'}
+            },
+        },
+        {
+            'name': 'MLFLOW_TRACKING_PASSWORD',
+            'valueFrom': {
+                'secretKeyRef': {'name': 'kfp-mlflow-credentials', 'key': 'password'}
+            },
+        },
+    ]
+    launcher['data']['plugins.mlflow'] = json.dumps(
+        {'endpoint': 'https://mlflow.example', 'settings': {'authType': 'bearer'}}
+    )
+    with pytest.raises(server_api.ApiException, match='tokenKey is required'):
+        client.create_run_from_pipeline_func(
+            stock_program, arguments={'value': 'x'}, run_name='bearer', namespace='team'
+        )
+    # Stock's default auth is kubernetes with workspaces mapped to the namespace.
+    launcher['data']['plugins.mlflow'] = json.dumps({'endpoint': 'https://mlflow.example'})
+    client.create_run_from_pipeline_func(
+        stock_program, arguments={'value': 'x'}, run_name='k8s', namespace='team'
+    )
+    payload = json.loads(
+        requests_seen[-1][2]['json']['workflow']['metadata']['annotations'][
+            'pipelines.kubeflow.org/plugins'
+        ]
+    )['mlflow']
+    assert payload['settings'] == {
+        'authType': 'kubernetes',
+        'workspacesEnabled': True,
+        'workspace': 'team',
+    }
+
+
+def test_plugins_apply_to_recurring_runs(native_api, native_store, tmp_path):
+    from kfp import compiler
+    from kfp.compiler import argo_plugins
+
+    native_store['maps']['kfp-launcher'] = copy.deepcopy(LAUNCHER_MLFLOW)
+    client, _, requests_seen = native_api
+    experiment = client.create_experiment('Scheduled')
+    package = tmp_path / 'scheduled.yaml'
+    compiler.Compiler().compile(stock_program, str(package))
+    client.create_recurring_run(
+        experiment_id=experiment.experiment_id,
+        job_name='nightly',
+        cron_expression='0 0 * * *',
+        pipeline_package_path=str(package),
+        params={'value': 'x'},
+        plugins_input={'mlflow': {'experiment_name': 'nightly'}},
+    )
+    schedule = next(
+        options['json']['cronWorkflow']
+        for method, path, options in requests_seen
+        if method == 'POST' and path == '/argo/api/v1/cron-workflows/team'
+    )
+    assert schedule['spec']['workflowSpec']['hooks'] == argo_plugins.hooks()
+    payload = json.loads(
+        schedule['spec']['workflowMetadata']['annotations'][
+            'pipelines.kubeflow.org/plugins'
+        ]
+    )
+    assert payload['mlflow']['experiment_name'] == 'nightly'

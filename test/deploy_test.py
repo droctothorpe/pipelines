@@ -431,6 +431,7 @@ def test_tenant_bundle_prepares_a_namespace_for_the_cluster_wide_controller():
         ('RoleBinding', 'kfp-template-config'),
         ('Secret', 'my-minio-cred'),
         ('ServiceAccount', 'argo-workflow'),
+        ('WorkflowTemplate', 'kfp-plugins'),
     ]
     offload = next(
         item

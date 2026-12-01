@@ -401,7 +401,12 @@ def tasks(resource, pod_uids=None):
                 # nodes belong to the outer logical task, including real pods.
                 owners[key] = parent
             parent = parents.get(parent)
-    visible = {key: node for key, node in nodes.items() if key not in owners}
+    visible = {
+        key: node
+        for key, node in nodes.items()
+        # Workflow hook nodes run plugin steps, not pipeline tasks.
+        if key not in owners and '.hooks.' not in node.get('name', '')
+    }
     owned_children = defaultdict(list)
     child_tasks = defaultdict(list)
     for child, owner in owners.items():

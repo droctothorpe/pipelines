@@ -180,3 +180,20 @@ it('resolves component logs to its actual pod without changing the user-facing n
   expect(updates).toEqual([{ source: 'archive', lines: ['container logs'] }]);
   expect(vi.mocked(fetch).mock.calls[0][0]).toContain('/execute/main-logs');
 });
+
+it('leaves plugin hook nodes out of the run graph', () => {
+  const hooked: ArgoWorkflow = structuredClone(run);
+  hooked.status!.nodes!['wf-hook'] = {
+    id: 'wf-hook',
+    name: 'wf.hooks.kfp-plugins-start',
+    displayName: 'wf.hooks.kfp-plugins-start',
+    type: 'Pod',
+    phase: 'Succeeded',
+    templateRef: { name: 'kfp-plugins', template: 'kfp-plugins-start' },
+  } as any;
+  const ids = argoRunView(hooked)
+    .resolve(['root'])
+    .map((element) => element.id);
+  expect(ids.some((id) => id.includes('wf-hook'))).toBe(false);
+  expect(ids.some((id) => id.includes('produce'))).toBe(true);
+});

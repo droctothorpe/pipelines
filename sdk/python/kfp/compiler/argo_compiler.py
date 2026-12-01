@@ -1114,6 +1114,9 @@ class _Compiler:
                         'value': '{{workflow.name}}',
                     },
                     {'name': 'KFP_ARGO_NODE_ID', 'value': '{{pod.name}}'},
+                    # The DAG task name for plugins, without touching the
+                    # cache identity: the same text in every template.
+                    {'name': 'KFP_ARGO_NODE_NAME', 'value': '{{node.name}}'},
                     {
                         'name': 'KFP_ARGO_NAMESPACE',
                         'value': '{{workflow.namespace}}',
@@ -1749,7 +1752,7 @@ def compile_argo(
         if isinstance(declaration.get('value'), str):
             declaration['value'] = builder.value(declaration['value'])
         arguments.append(declaration)
-    from kfp.compiler import argo_kubernetes
+    from kfp.compiler import argo_kubernetes, argo_plugins
 
     spec = {
         'entrypoint': entrypoint,
@@ -1758,12 +1761,14 @@ def compile_argo(
         'templates': argo_kubernetes.harden(builder.templates),
     }
     graph = component.component_spec.implementation.graph
+    workspace = None
     if isinstance(graph, structures.CapturedGraph):
         if graph.config:
-            if graph.config.workspace:
+            workspace = graph.config.workspace
+            if workspace:
                 from kfp.compiler.argo_workspace import configure
 
-                configure(spec, graph.config.workspace)
+                configure(spec, workspace)
             for source, destination in [
                 ('ttl_seconds_after_finished', 'secondsAfterCompletion'),
                 ('ttl_seconds_after_success', 'secondsAfterSuccess'),
@@ -1776,6 +1781,7 @@ def compile_argo(
                 spec['activeDeadlineSeconds'] = (
                     graph.config.active_deadline_seconds
                 )
+    spec['podSpecPatch'] = argo_plugins.pod_patch(workspace=bool(workspace))
     name = _name(pipeline_name or component.name)[:48]
     version = hashlib.sha256(_json(spec).encode()).hexdigest()[:12]
     metadata = {

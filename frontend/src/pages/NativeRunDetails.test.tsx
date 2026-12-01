@@ -460,6 +460,35 @@ describe('tabs', () => {
     expect(screen.getByText('3')).toBeInTheDocument();
   });
 
+  it('shows the MLflow run link when the run used the plugin', async () => {
+    setup('/runs/details/uid-one', [], {
+      run: {
+        ...run,
+        metadata: {
+          ...run.metadata,
+          annotations: { ...run.metadata.annotations, 'pipelines.kubeflow.org/plugins': '{"mlflow":{}}' },
+        },
+        status: {
+          ...run.status,
+          nodes: {
+            ...run.status?.nodes,
+            hook: {
+              id: 'hook',
+              name: 'run-one.hooks.kfp-plugins-start',
+              type: 'Pod',
+              phase: 'Succeeded',
+              outputs: { parameters: [{ name: 'run_url', value: 'http://mlflow/#/experiments/1/runs/r' }] },
+            },
+          },
+        },
+      } as typeof run,
+    });
+    await loaded();
+    await click('Detail');
+    expect(screen.getByText('MLflow run')).toBeInTheDocument();
+    expect(screen.getByText('http://mlflow/#/experiments/1/runs/r')).toBeInTheDocument();
+  });
+
   it('shows the manifest on the Pipeline Spec tab', async () => {
     setup();
     await loaded();

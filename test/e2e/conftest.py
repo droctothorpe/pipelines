@@ -18,7 +18,8 @@ Optional settings: ``KFP_TEST_IMAGE`` (a prebuilt image carrying this SDK, used
 by components that would otherwise install KFP from PyPI), ``KFP_TEST_CONTEXT``
 (a kubeconfig context for the direct-Kubernetes authentication test, and
 KFP_TEST_ARGO_SERVER for its archive reads straight from Argo Server),
-``KFP_TEST_ARTIFACT_ROOT`` (an alternative object-store root), and
+``KFP_TEST_ARTIFACT_ROOT`` (an alternative object-store root),
+``KFP_TEST_MLFLOW`` (the deployment's MLflow server, for the plugin test), and
 ``--e2e-output`` (where the JSON report and compiled manifests are written).
 """
 
@@ -48,6 +49,7 @@ class Settings:
     context: str | None
     argo_server: str | None
     artifact_root: str
+    mlflow: str | None
 
 
 def pytest_addoption(parser):
@@ -122,6 +124,7 @@ def settings(request):
         artifact_root=os.environ.get(
             'KFP_TEST_ARTIFACT_ROOT', 's3://argo-artifacts'
         ).rstrip('/'),
+        mlflow=os.environ.get('KFP_TEST_MLFLOW') or None,
     )
 
 

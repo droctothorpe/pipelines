@@ -12,6 +12,9 @@ USES_WORKSPACE = (
     NEEDS_WORKSPACE
     + " && (inputs.parameters['kfp-workspace-apply'] ?? 'true') == 'true'"
 )
+# Pod patch pieces for tasks that use the workspace (expr-lang fragments).
+VOLUMES = "[sprig.dict('name', 'kfp-workspace', 'persistentVolumeClaim', sprig.dict('claimName', workflow.name + '-kfp-workspace'))]"
+MOUNTS = "[sprig.dict('name', 'kfp-workspace', 'mountPath', '/kfp-workspace')]"
 
 
 def configure(spec, workspace):
@@ -57,9 +60,6 @@ def configure(spec, workspace):
                     'Workspace path conflicts with a user volume mount.'
                 )
     spec['volumeClaimTemplates'] = [{'metadata': {'name': NAME}, 'spec': claim}]
-    # Workflow and template pod patches are applied separately by Argo, preserving
-    # dynamic resource/staging patches and avoiding mounts on unrelated tasks.
-    patch = "sprig.dict('volumes', [sprig.dict('name', 'kfp-workspace', 'persistentVolumeClaim', sprig.dict('claimName', workflow.name + '-kfp-workspace'))], 'containers', [sprig.dict('name', 'main', 'volumeMounts', [sprig.dict('name', 'kfp-workspace', 'mountPath', '/kfp-workspace')])])"
-    spec['podSpecPatch'] = (
-        '{{=toJson(' + USES_WORKSPACE + ' ? ' + patch + ' : sprig.dict())}}'
-    )
+    # The workflow-level pod patch (argo_plugins.pod_patch) mounts the claim on
+    # tasks that use the workspace; Argo applies template patches separately,
+    # preserving dynamic resource/staging patches.

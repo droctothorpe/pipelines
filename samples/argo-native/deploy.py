@@ -18,6 +18,7 @@ UI authentication modes:
 
 import argparse
 import copy
+import json
 import os
 import urllib.request
 from pathlib import Path
@@ -170,7 +171,103 @@ def repository_data(configmap, namespace, multi_user):
         configmap['data'][key] = value
 
 
-def tenant_resources(upstream, namespace, tenant):
+MLFLOW_IMAGE = 'ghcr.io/mlflow/mlflow:v3.13.0'
+MLFLOW_PORT = 5000
+
+
+def plugin_templates(namespace):
+    """The ``kfp-plugins`` WorkflowTemplate every pipeline namespace needs for
+    run plugins; the templates come from the SDK so pods run the same code."""
+    from kfp.compiler import argo_plugins
+
+    return argo_plugins.workflow_template(namespace)
+
+
+def mlflow_resources(namespace, kfp_base_url=''):
+    """A single-node MLflow tracking server for the deployment plus the
+    namespace's ``kfp-launcher`` ConfigMap pointing the plugin at it, the
+    counterpart of stock's ``plugins.mlflow`` API-server configuration. No
+    auth and an emptyDir store: a test and demo setting, not production."""
+    settings = {'authType': 'none', 'injectUserEnvVars': True}
+    if kfp_base_url:
+        settings['kfpBaseURL'] = kfp_base_url
+    return [
+        {
+            'apiVersion': 'apps/v1',
+            'kind': 'Deployment',
+            'metadata': {'name': 'mlflow', 'namespace': namespace},
+            'spec': {
+                'selector': {'matchLabels': {'app': 'mlflow'}},
+                'template': {
+                    'metadata': {'labels': {'app': 'mlflow'}},
+                    'spec': {
+                        'containers': [
+                            {
+                                'name': 'mlflow',
+                                'image': MLFLOW_IMAGE,
+                                'command': ['mlflow', 'server'],
+                                'args': [
+                                    '--host',
+                                    '0.0.0.0',
+                                    '--port',
+                                    str(MLFLOW_PORT),
+                                    '--backend-store-uri',
+                                    'sqlite:////mlflow/mlflow.db',
+                                    '--artifacts-destination',
+                                    '/mlflow/artifacts',
+                                    '--serve-artifacts',
+                                    # Pods reach it by service name; MLflow 3's
+                                    # host allow-list would reject that.
+                                    '--disable-security-middleware',
+                                ],
+                                'ports': [{'containerPort': MLFLOW_PORT}],
+                                'readinessProbe': {
+                                    'httpGet': {
+                                        'path': '/health',
+                                        'port': MLFLOW_PORT,
+                                    }
+                                },
+                                'volumeMounts': [
+                                    {'name': 'store', 'mountPath': '/mlflow'}
+                                ],
+                            }
+                        ],
+                        'volumes': [{'name': 'store', 'emptyDir': {}}],
+                    },
+                },
+            },
+        },
+        {
+            'apiVersion': 'v1',
+            'kind': 'Service',
+            'metadata': {'name': 'mlflow', 'namespace': namespace},
+            'spec': {
+                'selector': {'app': 'mlflow'},
+                'ports': [{'port': MLFLOW_PORT, 'targetPort': MLFLOW_PORT}],
+            },
+        },
+        mlflow_launcher_config(namespace, namespace, settings),
+    ]
+
+
+def mlflow_launcher_config(namespace, mlflow_namespace, settings):
+    return {
+        'apiVersion': 'v1',
+        'kind': 'ConfigMap',
+        'metadata': {'name': 'kfp-launcher', 'namespace': namespace},
+        'data': {
+            'plugins.mlflow': json.dumps(
+                {
+                    'endpoint': f'http://mlflow.{mlflow_namespace}:{MLFLOW_PORT}',
+                    'settings': settings,
+                },
+                indent=2,
+            )
+        },
+    }
+
+
+def tenant_resources(upstream, namespace, tenant, mlflow=False):
     """What a namespace needs to run pipelines under a cluster-wide controller:
     the workflow account, cache state, template offload rights, and the artifact
     repository with its credentials (the controller's own default is the
@@ -197,6 +294,16 @@ def tenant_resources(upstream, namespace, tenant):
             if subject['name'] == 'argo':
                 subject['namespace'] = namespace
         result.append(resource)
+    result.append(plugin_templates(tenant))
+    if mlflow:
+        # The tenant tracks into the platform namespace's MLflow server.
+        result.append(
+            mlflow_launcher_config(
+                tenant,
+                namespace,
+                {'authType': 'none', 'injectUserEnvVars': True},
+            )
+        )
     return result
 
 
@@ -209,6 +316,7 @@ def resources(
     userid_prefix='',
     gateway=None,
     ingress_principal=DEFAULT_INGRESS_PRINCIPAL,
+    mlflow=False,
 ):
     if auth_mode not in AUTH_MODES:
         raise ValueError(
@@ -429,6 +537,9 @@ def resources(
             },
         }
     )
+    result.append(plugin_templates(namespace))
+    if mlflow:
+        result.extend(mlflow_resources(namespace))
     return result
 
 
@@ -469,12 +580,20 @@ def main():
         help='emit only what this existing namespace needs to run pipelines '
         'under the multi-user deployment in --namespace',
     )
+    parser.add_argument(
+        '--mlflow',
+        action='store_true',
+        help='also deploy an MLflow tracking server (no auth, emptyDir store) '
+        'and configure the MLflow run plugin for the namespace or tenant',
+    )
     args = parser.parse_args()
     url = f'https://raw.githubusercontent.com/argoproj/argo-workflows/{VERSION}/manifests/quick-start-postgres.yaml'
     with urllib.request.urlopen(url, timeout=60) as response:
         upstream = list(yaml.safe_load_all(response.read()))
     if args.tenant:
-        emitted = tenant_resources(upstream, args.namespace, args.tenant)
+        emitted = tenant_resources(
+            upstream, args.namespace, args.tenant, args.mlflow
+        )
     else:
         emitted = resources(
             upstream,
@@ -485,6 +604,7 @@ def main():
             args.userid_prefix,
             args.istio_gateway,
             args.ingress_principal,
+            args.mlflow,
         )
     print(yaml.safe_dump_all(emitted, sort_keys=False))
 

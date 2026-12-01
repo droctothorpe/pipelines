@@ -190,6 +190,56 @@ bound bucket with the repository Argo staged and fails loudly on a mismatch, so
 a package submitted by hand with a stale root cannot record URIs that point
 nowhere.
 
+## Run plugins (MLflow)
+
+Stock's run plugins (`plugins_input` on run creation; the MLflow plugin is the
+one that exists) work from the namespace's `kfp-launcher` ConfigMap, the same
+place stock's multi-user deployments configured them. Put the plugin block under
+the key `plugins.mlflow`; the native stack has no API-server `config.json` to
+fall back on, so `endpoint` is required here:
+
+```yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kfp-launcher
+  namespace: team-a
+data:
+  plugins.mlflow: |
+    {
+      "endpoint": "http://mlflow.mlflow:5000",
+      "timeout": "30s",
+      "settings": {
+        "authType": "none",
+        "injectUserEnvVars": true,
+        "defaultExperimentName": "KFP-Default"
+      }
+    }
+```
+
+The settings are stock's (`authType` `kubernetes`, `bearer`, `basic-auth` or
+`none`; `credentialSecretRef` keys read from the fixed `kfp-mlflow-credentials`
+Secret; `workspacesEnabled`, `experimentDescription`, `kfpBaseURL`,
+`kfpRunURLPathTemplate`, `mlflowBaseURL`, `mlflowUIPathPrefix`,
+`injectUserEnvVars`). Once the block exists every run in the namespace is
+tracked unless its `plugins_input` says `{"mlflow": {"disabled": true}}`;
+`experiment_name` and `experiment_id` override the default experiment per run.
+`deploy.py --mlflow` adds a tracking server and this ConfigMap to a deployment,
+which is what CI uses.
+
+What runs where: the SDK client and the UI resolve the ConfigMap at submission
+and set the `pipelines.kubeflow.org/plugins` annotation plus two Argo workflow
+hooks. The hooks run the `kfp-plugins` WorkflowTemplate that `deploy.py`
+installs in every pipeline namespace: a start pod opens the parent MLflow run
+(its outputs become `plugins_output`) and an exit pod closes it with the run's
+status. Every pod receives the configuration through the compiled pod patch,
+and the embedded bridge opens a nested MLflow run per Python component, injects
+`MLFLOW_RUN_ID`, `MLFLOW_TRACKING_URI` and `MLFLOW_EXPERIMENT_ID` into user
+code when `injectUserEnvVars` is set, and records the task's inputs, scalar
+metrics and status, as stock's launcher did. Hook pods are not pipeline tasks;
+run listings and the graph leave them out. See `docs/compatibility.md` (C57 and
+its L rows) for what differs from stock.
+
 ## Compile and submit
 
 `components.py` is the dataset → model → metrics example. The ordinary

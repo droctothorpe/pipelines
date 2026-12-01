@@ -441,6 +441,12 @@ def execute(function: Callable, contract: dict, parameters: list[dict]) -> dict:
         {'inputs': inputs, 'outputs': outputs}, function, **options
     )
     assigned = dict(executor.output_artifacts)
+    plugins = _plugins()
+    task_run = (
+        plugins.task_start(plugins.configuration(), task_name(function))
+        if plugins
+        else None
+    )
     for name, port in contract.get('inputs', {}).items():
         if (
             port.get('artifactList')
@@ -460,9 +466,15 @@ def execute(function: Callable, contract: dict, parameters: list[dict]) -> dict:
             output = executor.execute()
         except SystemExit as error:
             if error.code not in (None, 0):
+                if plugins:
+                    plugins.task_end(task_run, 'FAILED')
                 raise
             # sys.exit(0) is successful completion, not permission to omit metadata.
             output = executor.write_executor_output()
+        except BaseException:
+            if plugins:
+                plugins.task_end(task_run, 'FAILED')
+            raise
         for name, artifact in list(executor.output_artifacts.items()):
             if artifact.uri or name not in assigned:
                 continue
@@ -555,7 +567,32 @@ def execute(function: Callable, contract: dict, parameters: list[dict]) -> dict:
             _write(port['identityPath'], json.dumps(identity, allow_nan=False))
         summary['artifacts'].append(metadata)
     _write(f'{root}/metadata.json', json.dumps(summary, allow_nan=False))
+    if plugins:
+        # Stock's launcher logged the task's inputs as parameters and its
+        # system.Metrics numbers as metrics, then closed the nested run.
+        plugins.task_end(
+            task_run, 'SUCCEEDED', summary['metrics'], inputs['parameterValues']
+        )
     return summary
+
+
+def task_name(function=None):
+    """The DAG task name from Argo's node name (``wf.group(0:1).train`` or
+    ``wf.train(0)`` for a retry attempt), as stock named nested runs."""
+    name = os.environ.get('KFP_ARGO_NODE_NAME', '')
+    name = name.rsplit('.', 1)[-1].split('(', 1)[0]
+    return name or getattr(function, '__name__', 'task')
+
+
+def _plugins():
+    """The plugin module when this run uses a plugin: the copy the bootstrap
+    embedded, else the installed one."""
+    if not os.environ.get('KFP_PLUGINS'):
+        return None
+    module = sys.modules.get('_kfp_native_plugins')
+    if module is None:
+        from kfp.dsl import argo_plugins as module
+    return module
 
 
 def main():
