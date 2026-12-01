@@ -23,7 +23,9 @@ export const HOOKS = {
 };
 
 type Spec = Record<string, any>;
-export type PluginsInput = { mlflow?: { experiment_name?: string; experiment_id?: string; disabled?: boolean } };
+export type PluginsInput = {
+  mlflow?: { experiment_name?: string; experiment_id?: string; disabled?: boolean };
+};
 
 export async function namespacePluginConfig(namespace: string): Promise<Spec | undefined> {
   let config: Spec;
@@ -58,7 +60,9 @@ function credentialEnv(settings: Spec) {
         : [];
   return needed.map(([name, key]) => {
     if (!reference[key])
-      throw new Error(`credentialSecretRef.${key} is required for auth type "${settings.authType}".`);
+      throw new Error(
+        `credentialSecretRef.${key} is required for auth type "${settings.authType}".`,
+      );
     return { name, valueFrom: { secretKeyRef: { name: CREDENTIAL_SECRET, key: reference[key] } } };
   });
 }
@@ -79,7 +83,8 @@ export async function bindPlugins(namespace: string, input?: PluginsInput) {
   settings.authType = settings.authType || 'kubernetes';
   if (!AUTH_TYPES.includes(settings.authType))
     throw new Error(`Unsupported MLflow auth type "${settings.authType}".`);
-  if (settings.workspacesEnabled === undefined) settings.workspacesEnabled = settings.authType === 'kubernetes';
+  if (settings.workspacesEnabled === undefined)
+    settings.workspacesEnabled = settings.authType === 'kubernetes';
   if (settings.workspacesEnabled) settings.workspace = namespace;
   const payload: Spec = { endpoint: config.endpoint, settings, env: credentialEnv(settings) };
   for (const key of ['timeout', 'tls']) if (config[key]) payload[key] = config[key];

@@ -51,18 +51,20 @@ export function componentNodeViews(run: ArgoWorkflow) {
     if (owner && ['Failed', 'Error'].includes(node.phase || '') && node.message)
       failures.set(owner, node.message);
   }
-  return nodes
-    // Workflow hook nodes run plugin steps, not pipeline tasks.
-    .filter((node) => !owners.has(node.id) && !String(node.name || '').includes('.hooks.'))
-    .map((node) =>
-      wrappers.has(node.id)
-        ? {
-            ...node,
-            type: names.get(node.templateName) || 'Container',
-            message: node.message || failures.get(node.id),
-          }
-        : node,
-    );
+  return (
+    nodes
+      // Workflow hook nodes run plugin steps, not pipeline tasks.
+      .filter((node) => !owners.has(node.id) && !String(node.name || '').includes('.hooks.'))
+      .map((node) =>
+        wrappers.has(node.id)
+          ? {
+              ...node,
+              type: names.get(node.templateName) || 'Container',
+              message: node.message || failures.get(node.id),
+            }
+          : node,
+      )
+  );
 }
 
 export function displayParameters(

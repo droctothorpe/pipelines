@@ -37,7 +37,8 @@ function mockRepository() {
         return new Response('{}');
       }
       // Submission also looks for a plugin configuration; none here.
-      if (String(path).endsWith('/configmaps/kfp-launcher')) return new Response('{}', { status: 404 });
+      if (String(path).endsWith('/configmaps/kfp-launcher'))
+        return new Response('{}', { status: 404 });
       expect(path).toContain('/configmaps/artifact-repositories');
       return new Response(
         JSON.stringify({

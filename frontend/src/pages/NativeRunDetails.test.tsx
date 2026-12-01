@@ -466,7 +466,10 @@ describe('tabs', () => {
         ...run,
         metadata: {
           ...run.metadata,
-          annotations: { ...run.metadata.annotations, 'pipelines.kubeflow.org/plugins': '{"mlflow":{}}' },
+          annotations: {
+            ...run.metadata.annotations,
+            'pipelines.kubeflow.org/plugins': '{"mlflow":{}}',
+          },
         },
         status: {
           ...run.status,
@@ -477,7 +480,9 @@ describe('tabs', () => {
               name: 'run-one.hooks.kfp-plugins-start',
               type: 'Pod',
               phase: 'Succeeded',
-              outputs: { parameters: [{ name: 'run_url', value: 'http://mlflow/#/experiments/1/runs/r' }] },
+              outputs: {
+                parameters: [{ name: 'run_url', value: 'http://mlflow/#/experiments/1/runs/r' }],
+              },
             },
           },
         },

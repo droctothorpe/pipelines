@@ -225,7 +225,12 @@ it('binds a configured MLflow plugin into the run annotation and hooks', async (
       String(url).endsWith('/configmaps/kfp-launcher')
         ? new Response(
             JSON.stringify({
-              data: { 'plugins.mlflow': JSON.stringify({ endpoint: 'http://mlflow:5000', settings: { authType: 'none' } }) },
+              data: {
+                'plugins.mlflow': JSON.stringify({
+                  endpoint: 'http://mlflow:5000',
+                  settings: { authType: 'none' },
+                }),
+              },
             }),
           )
         : new Response('{}'),
@@ -233,9 +238,12 @@ it('binds a configured MLflow plugin into the run annotation and hooks', async (
   );
   await submitRun('team', version, {}, 'experiment-a');
   const body = JSON.parse(submission()[1]?.body as string).workflow;
-  expect(JSON.parse(body.metadata.annotations['pipelines.kubeflow.org/plugins']).mlflow.endpoint).toBe(
-    'http://mlflow:5000',
-  );
-  expect(body.spec.hooks.exit.templateRef).toEqual({ name: 'kfp-plugins', template: 'kfp-plugins-exit' });
+  expect(
+    JSON.parse(body.metadata.annotations['pipelines.kubeflow.org/plugins']).mlflow.endpoint,
+  ).toBe('http://mlflow:5000');
+  expect(body.spec.hooks.exit.templateRef).toEqual({
+    name: 'kfp-plugins',
+    template: 'kfp-plugins-exit',
+  });
   expect(body.spec.hooks['kfp-plugins-start'].expression).toBe('workflow.status == "Running"');
 });
