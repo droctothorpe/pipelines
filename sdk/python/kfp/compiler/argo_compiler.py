@@ -88,6 +88,44 @@ def _ref(scope, name):
     return '{{' + scope + '.' + name + '}}'
 
 
+def _annotate_artifact_outputs(annotations, spec):
+    """Record output artifact types so a loaded manifest keeps its
+    interface."""
+    types = {
+        name: port.type
+        for name, port in (spec.outputs or {}).items()
+        if not structures.spec_type_is_parameter(port.type)
+    }
+    if types:
+        annotations[structures.OUTPUT_ARTIFACT_TYPES_ANNOTATION] = _json(types)
+
+
+def _retry_strategy(retry):
+    count = retry.max_retry_count if retry.max_retry_count is not None else 0
+    if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+        raise ValueError('num_retries must be a non-negative integer.')
+    factor = retry.backoff_factor if retry.backoff_factor is not None else 2
+    if (
+        isinstance(factor, bool)
+        or not isinstance(factor, (int, float))
+        or factor < 1
+        or not float(factor).is_integer()
+    ):
+        raise ValueError(
+            'Argo requires a positive integer backoff_factor; use e.g. 2 or 2.0, not a fractional factor.'
+        )
+    return {
+        'limit': str(count),
+        # Direct component exits are Failed, not KFP driver errors.
+        'retryPolicy': retry.policy or 'Always',
+        'backoff': {
+            'duration': f'{structures.convert_duration_to_seconds(retry.backoff_duration or "0s")}s',
+            'factor': str(int(factor)),
+            'maxDuration': f'{structures.convert_duration_to_seconds(retry.backoff_max_duration or "3600s")}s',
+        },
+    }
+
+
 def local_image_reference(image: str, digest: str) -> str:
     """Name a local image snapshot by its verified Docker build identity."""
     if not re.fullmatch(r'sha256:[0-9a-f]{64}', digest):
@@ -191,6 +229,8 @@ class _Compiler:
         )
 
     def compile_component(self, component_spec, task=None):
+        if component_spec.implementation.native is not None:
+            return self.inline(component_spec, task)
         graph = component_spec.implementation.graph
         if graph is not None:
             if not isinstance(graph, structures.CapturedGraph):
@@ -246,6 +286,7 @@ class _Compiler:
                         }
                     )
                 )
+                _annotate_artifact_outputs(annotations, component_spec)
                 returned = argo_parameters.output_mapping(graph)
                 annotations['pipelines.kubeflow.org/output-parameter-types'] = (
                     _json(
@@ -286,6 +327,86 @@ class _Compiler:
         if task is None:
             task = pipeline_task.PipelineTask(component_spec, {})
         return self.leaf(task)
+
+    def inline(self, component_spec, task):
+        """Copy a loaded WorkflowTemplate's templates into this manifest, as a
+        nested Python pipeline would be compiled, and return its entrypoint.
+
+        Workflow-level settings of the loaded manifest (service account, TTL,
+        deadline, pod patch) belong to the enclosing pipeline; a top-level
+        recompile carries the TTL and deadline over in ``compile_argo``.
+        """
+        native = component_spec.implementation.native
+        if native.spec.get('volumeClaimTemplates'):
+            raise ValueError(
+                f'{component_spec.name!r} was compiled with a workspace, which a '
+                'loaded WorkflowTemplate cannot share with the pipeline using it; '
+                'load it from its Python source instead.'
+            )
+        # Settings the compiler applies while building pods cannot reach
+        # templates that are already compiled; say so rather than drop them.
+        enclosing = self.nested_tasks + ([task] if task else [])
+        for label, unsupported in (
+            (
+                'Kubernetes settings',
+                [
+                    t.name
+                    for t in enclosing
+                    if t.platform_config.get('kubernetes')
+                ],
+            ),
+            (
+                'A custom cache key',
+                [t.name for t in enclosing if t._task_spec.cache_key],
+            ),
+        ):
+            if unsupported:
+                raise ValueError(
+                    f'{label} on {unsupported} cannot be applied to '
+                    f'{component_spec.name!r}, a loaded WorkflowTemplate whose '
+                    'pods are already compiled; set them before compiling it.'
+                )
+        templates = copy.deepcopy(native.spec['templates'])
+        names = {}
+        for template in templates:
+            original = re.sub(r'^t[0-9]+-', '', template['name'])
+            names[template['name']] = (
+                f't{len(self.templates) + len(names)}-{original}'
+            )
+        caching_off = self.disable_caching or bool(
+            task and not task._task_spec.enable_caching
+        )
+        for template in templates:
+            template['name'] = names[template['name']]
+            for item in template.get('dag', {}).get('tasks', []):
+                item['template'] = names[item['template']]
+            if caching_off:
+                template.pop('memoize', None)
+        entrypoint = next(
+            template
+            for template in templates
+            if template['name'] == names[native.spec['entrypoint']]
+        )
+        if task is not None:
+            if task._task_spec.display_name:
+                entrypoint.setdefault('metadata', {}).setdefault(
+                    'annotations', {}
+                )[
+                    'workflows.argoproj.io/display-name'
+                ] = task._task_spec.display_name
+            if task._task_spec.retry_policy:
+                if 'container' in entrypoint:
+                    entrypoint['retryStrategy'] = _retry_strategy(
+                        task._task_spec.retry_policy
+                    )
+                else:
+                    warnings.warn(
+                        f'Retry policy on nested pipeline task {task.name!r} is ignored, as in stock KFP: '
+                        'a sub-pipeline is not retried as a whole. Set retries on its inner tasks.',
+                        stacklevel=2,
+                    )
+        self.templates.extend(templates)
+        return entrypoint['name']
 
     def graph(self, component_spec, graph):
         root = graph.pipeline.groups[0]
@@ -1267,39 +1388,7 @@ class _Compiler:
         )
         retry = task._task_spec.retry_policy
         if retry:
-            count = (
-                retry.max_retry_count
-                if retry.max_retry_count is not None
-                else 0
-            )
-            if (
-                isinstance(count, bool)
-                or not isinstance(count, int)
-                or count < 0
-            ):
-                raise ValueError('num_retries must be a non-negative integer.')
-            factor = (
-                retry.backoff_factor if retry.backoff_factor is not None else 2
-            )
-            if (
-                isinstance(factor, bool)
-                or not isinstance(factor, (int, float))
-                or factor < 1
-                or not float(factor).is_integer()
-            ):
-                raise ValueError(
-                    'Argo requires a positive integer backoff_factor; use e.g. 2 or 2.0, not a fractional factor.'
-                )
-            template['retryStrategy'] = {
-                'limit': str(count),
-                # Direct component exits are Failed, not KFP driver errors.
-                'retryPolicy': retry.policy or 'Always',
-                'backoff': {
-                    'duration': f'{structures.convert_duration_to_seconds(retry.backoff_duration or "0s")}s',
-                    'factor': str(int(factor)),
-                    'maxDuration': f'{structures.convert_duration_to_seconds(retry.backoff_max_duration or "3600s")}s',
-                },
-            }
+            template['retryStrategy'] = _retry_strategy(retry)
         annotations = template.setdefault('metadata', {}).setdefault(
             'annotations', {}
         )
@@ -1395,6 +1484,8 @@ class _Compiler:
             template.setdefault('metadata', {}).setdefault('annotations', {})[
                 'workflows.argoproj.io/display-name'
             ] = task._task_spec.display_name
+        # After the cache fingerprint, so recording types changes no identity.
+        _annotate_artifact_outputs(annotations, spec)
         if validate_scalars:
             from kfp.compiler.argo_scalars import wrap
 
@@ -1781,6 +1872,11 @@ def compile_argo(
                 spec['activeDeadlineSeconds'] = (
                     graph.config.active_deadline_seconds
                 )
+    native = component.component_spec.implementation.native
+    if native is not None:
+        for key in ('ttlStrategy', 'activeDeadlineSeconds'):
+            if key in native.spec:
+                spec[key] = copy.deepcopy(native.spec[key])
     spec['podSpecPatch'] = argo_plugins.pod_patch(workspace=bool(workspace))
     name = _name(pipeline_name or component.name)[:48]
     version = hashlib.sha256(_json(spec).encode()).hexdigest()[:12]
@@ -1794,6 +1890,8 @@ def compile_argo(
             or (
                 graph.display_name
                 if isinstance(graph, structures.CapturedGraph)
+                else native.display_name
+                if native is not None
                 else None
             )
             or component.name,

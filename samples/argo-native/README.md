@@ -279,6 +279,16 @@ archived run to the active list; experiments archive and restore as a unit (A16)
 Namespace metadata transfer is unavailable. Experiment
 ConfigMap deletion remains a Kubernetes operation, not a custom UI button.
 
+A compiled WorkflowTemplate is also a component. `components.load_component_from_file`
+(or `_text`/`_url`) accepts the file `compile` wrote for a component or a whole
+pipeline and returns a component with the pipeline's parameters and outputs; using
+it in another pipeline inlines its templates, so the result is what compiling
+around the Python source gives. PipelineSpec IR container definitions from
+`save_to_component_yaml` and shared component hubs load as before. Root artifact
+inputs are not part of a loaded interface, Kubernetes settings and custom cache
+keys cannot be set on a loaded task, and a pipeline compiled with a workspace has
+to be reused from its Python source.
+
 The CLI also supports native output:
 
 ```sh

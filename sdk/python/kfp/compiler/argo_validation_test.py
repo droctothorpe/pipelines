@@ -8,13 +8,15 @@ unchanged. Where native behavior departs from stock, the test is a strict
 xfail naming the ``docs/compatibility.md`` row or the compiler gap.
 """
 
+import copy
 import json
-from typing import List, Optional
+import re
+from typing import List, NamedTuple, Optional
 
 import pytest
 import yaml
 
-from kfp import compiler, components, dsl
+from kfp import compiler, components, dsl, kubernetes
 from kfp.dsl import Artifact, Input, Model, Output, PipelineTaskFinalStatus
 from kfp.dsl.types import type_utils
 
@@ -1563,12 +1565,6 @@ class TestYamlComments:
             'docstring long description. docstring long description.'
         )
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason='C44: a compiled pipeline is a WorkflowTemplate that '
-        'load_component_from_file rejects, so the stock reload-and-recompile '
-        'idempotency check cannot run.',
-    )
     def test_compiled_pipeline_reloads_as_component(self, tmp_path):
         @dsl.pipeline()
         def my_pipeline(
@@ -1639,3 +1635,306 @@ class TestRootArtifactInputs:
 
         with pytest.raises(ValueError, match='has no artifact at run time'):
             compile_manifest(my_pipeline, tmp_path)
+
+
+@dsl.component
+def make(n: int, data: Output[dsl.Dataset]) -> int:
+    return n
+
+
+@dsl.component
+def maybe(n: Optional[int] = None) -> str:
+    return str(n)
+
+
+@dsl.component
+def consume(data: Input[Artifact], n: int, text: str = 'd') -> str:
+    return str(n)
+
+
+Inner = NamedTuple(
+    'Inner', [('count', int), ('echo', int), ('data', dsl.Dataset)]
+)
+
+
+@dsl.pipeline(name='inner', description='inner doc', display_name='Inner')
+def inner(
+    n: int,
+    flag: Optional[int] = None,
+    items: list = [1, 2],
+    cfg: dict = {'a': 1},
+    s: str = 'x y',
+) -> Inner:
+    with dsl.ParallelFor([1, 2]) as item:
+        make(n=item)
+    maybe(n=flag)
+    one = make(n=n)
+    return Inner(
+        count=one.outputs['Output'], echo=flag, data=one.outputs['data']
+    )
+
+
+@dsl.pipeline
+def seeded(n: int, seed: Optional[Input[dsl.Dataset]] = None):
+    make(n=n)
+
+
+@dsl.pipeline
+def listy(n: int = 1) -> List[dsl.Dataset]:
+    with dsl.ParallelFor([1, 2]) as item:
+        made = make(n=item)
+    return dsl.Collected(made.outputs['data'])
+
+
+@dsl.pipeline(
+    pipeline_config=dsl.PipelineConfig(
+        ttl_seconds_after_finished=60, active_deadline_seconds=600
+    )
+)
+def bounded(n: int = 1):
+    make(n=n)
+
+
+def outer_with(sub):
+    """The same outer pipeline around a Python or a loaded ``inner``."""
+
+    @dsl.pipeline(name='outer')
+    def outer(n: int = 3, maybe_n: Optional[int] = None):
+        nested = sub(n=n, flag=maybe_n)
+        consume(
+            data=nested.outputs['data'],
+            n=nested.outputs['count'],
+            text=f'v{nested.outputs["echo"]}',
+        )
+        maybe(n=nested.outputs['echo'])
+
+    return outer
+
+
+def without_identities(manifest):
+    """A manifest minus the version hash and the leaves' cache fingerprints,
+    which carry the pipeline name they were compiled under."""
+    manifest = copy.deepcopy(manifest)
+    manifest['metadata'].pop('name')
+    for labels in (
+        manifest['metadata']['labels'],
+        manifest['spec']['workflowMetadata']['labels'],
+    ):
+        labels.pop('pipelines.kubeflow.org/version')
+    return re.sub(
+        r"sha256sum\('[0-9a-f]{64}'",
+        "sha256sum('FINGERPRINT'",
+        json.dumps(manifest, sort_keys=True),
+    )
+
+
+class TestLoadedWorkflowTemplates:
+    """C44: a WorkflowTemplate the compiler wrote loads as a component whose
+    templates are inlined where it is used."""
+
+    @staticmethod
+    def load(tmp_path, pipeline_func, **kwargs):
+        path = tmp_path / f'{pipeline_func.name}.yaml'
+        compiler.Compiler().compile(pipeline_func, str(path), **kwargs)
+        return components.load_component_from_file(str(path))
+
+    def test_interface_is_the_pipelines(self, tmp_path):
+        loaded = self.load(tmp_path, inner)
+        spec = loaded.component_spec
+        assert loaded.name == 'inner'
+        assert loaded.description == 'inner doc'
+        assert {
+            name: (port.type, port.optional, port.default)
+            for name, port in spec.inputs.items()
+        } == {
+            'n': ('Integer', False, None),
+            'flag': ('Integer', True, None),
+            'items': ('List', True, [1, 2]),
+            'cfg': ('Dict', True, {'a': 1}),
+            's': ('String', True, 'x y'),
+        }
+        # An optional root artifact is absent at run time (L02), so the
+        # compiled interface has no artifact inputs.
+        assert list(self.load(tmp_path, seeded).component_spec.inputs) == ['n']
+        assert {
+            name: (port.type, port.is_artifact_list)
+            for name, port in spec.outputs.items()
+        } == {
+            'count': ('Integer', False),
+            'echo': ('Integer', False),
+            'data': ('system.Dataset@0.0.1', False),
+        }
+        assert spec.implementation.native.output_kinds == {
+            'count': 'Integer',
+            'echo': 'NullableInteger',
+        }
+        assert spec.implementation.native.display_name == 'Inner'
+        listed = self.load(tmp_path, listy).component_spec.outputs['Output']
+        assert (listed.type, listed.is_artifact_list) == (
+            'system.Dataset@0.0.1',
+            True,
+        )
+
+    def test_loaded_pipeline_compiles_as_its_python_source(self, tmp_path):
+        """Inlining reproduces the nested compile, including the decoding of
+        the nullable output; only the leaves' cache fingerprints differ,
+        because they keep the identity they were compiled with."""
+        native = compile_manifest(outer_with(inner), tmp_path)
+        loaded = compile_manifest(
+            outer_with(self.load(tmp_path, inner)), tmp_path
+        )
+        assert without_identities(native) == without_identities(loaded)
+        assert native != loaded
+        assert [t['name'] for t in loaded['spec']['templates']] == [
+            t['name'] for t in native['spec']['templates']
+        ]
+
+    @pytest.mark.parametrize(
+        'pipeline_func', [inner, listy, bounded, make], ids=lambda f: f.name
+    )
+    def test_recompiling_a_loaded_manifest_reproduces_it(
+        self, tmp_path, pipeline_func
+    ):
+        loaded = self.load(tmp_path, pipeline_func)
+        original = yaml.safe_load(
+            (tmp_path / f'{pipeline_func.name}.yaml').read_text()
+        )
+        assert compile_manifest(loaded, tmp_path) == original
+
+    def test_workflow_kind_loads_too(self, tmp_path):
+        loaded = self.load(tmp_path, bounded, resource_kind='Workflow')
+        assert loaded.name == 'bounded'
+        assert compile_manifest(loaded, tmp_path)['kind'] == 'WorkflowTemplate'
+
+    def test_task_settings_apply_to_a_loaded_component(self, tmp_path):
+        loaded = self.load(tmp_path, make)
+
+        @dsl.pipeline
+        def settings(n: int = 1):
+            task = (
+                loaded(n=n)
+                .set_retry(3)
+                .set_display_name('Loaded make')
+                .set_caching_options(False)
+            )
+            consume(data=task.outputs['data'], n=task.outputs['Output'])
+
+        manifest = compile_manifest(settings, tmp_path)
+        assert [t['name'] for t in manifest['spec']['templates']] == [
+            't0-settings',
+            't1-make',
+            't2-consume',
+        ]
+        leaf = templates(manifest)['t1-make']
+        assert leaf['retryStrategy']['limit'] == '3'
+        assert (
+            leaf['metadata']['annotations'][
+                'workflows.argoproj.io/display-name'
+            ]
+            == 'Loaded make'
+        )
+        assert 'memoize' not in leaf
+        assert (
+            'pipelines.kubeflow.org/cache-policy'
+            in leaf['metadata']['annotations']
+        )
+
+    def test_compiler_caching_switch_reaches_inlined_templates(self, tmp_path):
+        loaded = self.load(tmp_path, inner)
+        path = tmp_path / 'pipeline.yaml'
+        compiler.Compiler(disable_caching=True).compile(
+            outer_with(loaded), str(path)
+        )
+        manifest = yaml.safe_load(path.read_text())
+        assert not any('memoize' in t for t in manifest['spec']['templates'])
+
+    def test_retry_on_a_loaded_pipeline_warns_as_on_a_nested_one(
+        self, tmp_path
+    ):
+        loaded = self.load(tmp_path, inner)
+
+        @dsl.pipeline
+        def outer(n: int = 1):
+            loaded(n=n).set_retry(2)
+
+        with pytest.warns(UserWarning, match='Retry policy on nested'):
+            manifest = compile_manifest(outer, tmp_path)
+        assert 'retryStrategy' not in templates(manifest)['t1-root']
+
+    def test_settings_that_cannot_reach_compiled_pods_are_refused(
+        self, tmp_path
+    ):
+        loaded = self.load(tmp_path, make)
+
+        @dsl.pipeline
+        def with_kubernetes(n: int = 1):
+            kubernetes.add_node_selector(loaded(n=n), 'pool', 'cpu')
+
+        with pytest.raises(
+            ValueError, match="Kubernetes settings on \\['make'\\]"
+        ):
+            compile_manifest(with_kubernetes, tmp_path)
+
+        @dsl.pipeline
+        def with_key(n: int = 1):
+            loaded(n=n).set_caching_options(True, cache_key='pinned')
+
+        with pytest.raises(ValueError, match='custom cache key'):
+            compile_manifest(with_key, tmp_path)
+
+        @dsl.pipeline
+        def middle(n: int):
+            loaded(n=n)
+
+        @dsl.pipeline
+        def with_nested_key(n: int = 1):
+            middle(n=n).set_caching_options(True, cache_key='pinned')
+
+        with pytest.raises(ValueError, match="cache key on \\['middle'\\]"):
+            compile_manifest(with_nested_key, tmp_path)
+
+    def test_workspace_pipeline_cannot_be_inlined(self, tmp_path):
+        @dsl.pipeline(
+            pipeline_config=dsl.PipelineConfig(
+                workspace=dsl.WorkspaceConfig(
+                    size='1Mi',
+                    kubernetes=dsl.KubernetesWorkspaceConfig(
+                        pvcSpecPatch={'accessModes': ['ReadWriteOnce']}
+                    ),
+                )
+            )
+        )
+        def shared(n: int = 1):
+            make(n=n)
+
+        loaded = self.load(tmp_path, shared)
+
+        @dsl.pipeline
+        def outer():
+            loaded()
+
+        with pytest.raises(ValueError, match='compiled with a workspace'):
+            compile_manifest(outer, tmp_path)
+
+    def test_contract_and_missing_types(self, tmp_path):
+        path = tmp_path / 'make.yaml'
+        compiler.Compiler().compile(make, str(path))
+        manifest = yaml.safe_load(path.read_text())
+        stale = copy.deepcopy(manifest)
+        stale['metadata']['annotations']['pipelines.kubeflow.org/contract'] = (
+            'kfp-argo/v0'
+        )
+        with pytest.raises(
+            ValueError, match="compiled for contract 'kfp-argo/v0'"
+        ):
+            components.load_component_from_text(yaml.safe_dump(stale))
+        # A manifest from before artifact types were recorded still loads;
+        # its artifacts are untyped.
+        del root_template(manifest)['metadata']['annotations'][
+            'pipelines.kubeflow.org/output-artifact-types'
+        ]
+        loaded = components.load_component_from_text(yaml.safe_dump(manifest))
+        assert (
+            loaded.component_spec.outputs['data'].type
+            == 'system.Artifact@0.0.1'
+        )

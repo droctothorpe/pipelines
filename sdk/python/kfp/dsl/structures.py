@@ -16,6 +16,7 @@
 import ast
 import dataclasses
 import itertools
+import json
 import re
 from decimal import Decimal
 from typing import Any, Dict, List, Mapping, Optional, Tuple, Union
@@ -525,6 +526,47 @@ class CapturedGraph:
     display_name: Optional[str] = None
 
 
+# Annotations the native compiler writes and the loader reads back.
+CONTRACT_ANNOTATION = 'pipelines.kubeflow.org/contract'
+PARAMETER_TYPES_ANNOTATION = 'pipelines.kubeflow.org/parameter-types'
+OUTPUT_PARAMETER_TYPES_ANNOTATION = (
+    'pipelines.kubeflow.org/output-parameter-types'
+)
+OUTPUT_ARTIFACT_TYPES_ANNOTATION = (
+    'pipelines.kubeflow.org/output-artifact-types'
+)
+NATIVE_KINDS = ('WorkflowTemplate', 'Workflow')
+# Argo artifacts travel with these companion parameters; the entrypoint's
+# remaining outputs are the component's own.
+ARTIFACT_URI_PREFIX = 'kfp-uri-'
+ARTIFACT_META_PREFIX = 'kfp-meta-'
+TASK_METADATA_OUTPUT = 'kfp-metadata'
+UNTYPED_ARTIFACT = 'system.Artifact@0.0.1'
+
+
+@dataclasses.dataclass
+class NativeTemplate:
+    """A WorkflowTemplate the native compiler wrote, loaded as a component.
+
+    The compiler inlines its templates into the pipeline that uses it, as it
+    compiles a nested Python pipeline, so the manifest is kept whole.
+
+    Attributes:
+        manifest: The WorkflowTemplate (or Workflow) document.
+        output_kinds: The entrypoint's output parameter kinds as compiled
+            (``NullableInteger`` and the like), which consumers decode.
+        display_name: The pipeline's display name, for a top-level recompile.
+    """
+
+    manifest: Dict[str, Any]
+    output_kinds: Dict[str, str]
+    display_name: Optional[str] = None
+
+    @property
+    def spec(self) -> Dict[str, Any]:
+        return self.manifest['spec']
+
+
 @dataclasses.dataclass
 class Implementation:
     """Implementation definition.
@@ -533,6 +575,7 @@ class Implementation:
         container: container implementation details.
         graph: graph implementation details.
         importer: importer implementation details.
+        native: a compiled WorkflowTemplate loaded as a component.
     """
 
     container: Optional[ContainerSpecImplementation] = None
@@ -541,6 +584,7 @@ class Implementation:
     graph: Optional[Union[CapturedGraph, 'pipeline_spec_pb2.PipelineSpec']] = (
         None
     )
+    native: Optional[NativeTemplate] = None
 
     @classmethod
     def from_pipeline_spec_dict(
@@ -786,11 +830,137 @@ class ComponentSpec:
         )
 
     @classmethod
+    def from_workflow_template(
+        cls, manifest: Dict[str, Any]
+    ) -> 'ComponentSpec':
+        """Loads a WorkflowTemplate or Workflow the native compiler wrote.
+
+        The interface comes from what the compiler recorded: root parameters
+        and their kinds from ``spec.arguments`` and the ``parameter-types``
+        annotation, outputs from the entrypoint template and its type
+        annotations. Root artifact inputs are not part of it: they are absent
+        at run time (an optional ``None`` default is the only form that
+        compiles), so the compiled entrypoint declares none.
+        """
+        from kfp.dsl.argo_runtime import SCHEMA
+
+        metadata = manifest.get('metadata') or {}
+        annotations = metadata.get('annotations') or {}
+        labels = metadata.get('labels') or {}
+        identity = f'{manifest.get("kind")} ' + repr(
+            metadata.get('name') or metadata.get('generateName') or ''
+        )
+        contract = annotations.get(CONTRACT_ANNOTATION)
+        if contract != SCHEMA:
+            raise ValueError(
+                identity
+                + (
+                    f' was compiled for contract {contract!r}'
+                    if contract
+                    else ' was not compiled by the KFP SDK'
+                )
+                + f'; only {SCHEMA} manifests load as components. '
+                'Compile the pipeline with this SDK.'
+            )
+        spec = manifest.get('spec') or {}
+        entrypoint = next(
+            (
+                template
+                for template in spec.get('templates') or []
+                if template['name'] == spec.get('entrypoint')
+            ),
+            None,
+        )
+        if entrypoint is None:
+            raise ValueError(identity + ' has no entrypoint template.')
+
+        def typed(annotations, key):
+            return json.loads(annotations.get(key) or '{}')
+
+        inputs = {}
+        kinds = typed(annotations, PARAMETER_TYPES_ANNOTATION)
+        for declaration in (spec.get('arguments') or {}).get(
+            'parameters'
+        ) or []:
+            name = declaration['name']
+            kind = kinds.get(name, 'String')
+            type_ = kind.removeprefix('Nullable')
+            if kind.startswith('Nullable'):
+                inputs[name] = InputSpec(
+                    type=type_, default=None, optional=True
+                )
+            elif 'value' in declaration:
+                value = declaration['value']
+                inputs[name] = InputSpec(
+                    type=type_,
+                    default=value if type_ == 'String' else json.loads(value),
+                    optional=True,
+                )
+            else:
+                inputs[name] = InputSpec(type=type_)
+
+        entry_annotations = (entrypoint.get('metadata') or {}).get(
+            'annotations'
+        ) or {}
+        parameter_kinds = typed(
+            entry_annotations, OUTPUT_PARAMETER_TYPES_ANNOTATION
+        )
+        artifact_types = typed(
+            entry_annotations, OUTPUT_ARTIFACT_TYPES_ANNOTATION
+        )
+        declared = entrypoint.get('outputs') or {}
+        artifacts = {
+            artifact['name'] for artifact in declared.get('artifacts') or []
+        }
+        outputs, output_kinds = {}, {}
+        for parameter in declared.get('parameters') or []:
+            name = parameter['name']
+            if name.startswith(ARTIFACT_URI_PREFIX):
+                port = name[len(ARTIFACT_URI_PREFIX) :]
+                outputs[port] = OutputSpec(
+                    type=artifact_types.get(port, UNTYPED_ARTIFACT),
+                    # A list travels as URIs and metadata only.
+                    is_artifact_list=port not in artifacts,
+                )
+            elif (
+                name.startswith(ARTIFACT_META_PREFIX)
+                or name == TASK_METADATA_OUTPUT
+            ):
+                continue
+            else:
+                kind = parameter_kinds.get(name, 'String')
+                output_kinds[name] = kind
+                outputs[name] = OutputSpec(type=kind.removeprefix('Nullable'))
+
+        return cls(
+            name=labels.get('pipelines.kubeflow.org/pipeline')
+            or metadata.get('name')
+            or metadata.get('generateName', '').rstrip('-')
+            or 'component',
+            implementation=Implementation(
+                native=NativeTemplate(
+                    manifest=manifest,
+                    output_kinds=output_kinds,
+                    display_name=annotations.get(
+                        'pipelines.kubeflow.org/display-name'
+                    )
+                    or None,
+                )
+            ),
+            description=annotations.get('pipelines.kubeflow.org/description')
+            or None,
+            inputs=inputs,
+            outputs=outputs,
+        )
+
+    @classmethod
     def from_yaml_documents(cls, component_yaml: str) -> 'ComponentSpec':
-        """Loads PipelineSpec IR YAML into a ComponentSpec.
+        """Loads component YAML into a ComponentSpec.
 
         Args:
-            component_yaml: PipelineSpec and optionally PlatformSpec YAML documents as a single string.
+            component_yaml: A WorkflowTemplate the native compiler wrote, or
+                PipelineSpec and optionally PlatformSpec YAML documents as a
+                single string.
 
         Returns:
             ComponentSpec: The ComponentSpec object.
@@ -827,12 +997,23 @@ class ComponentSpec:
             component_yaml
         )
 
-        if 'implementation' in pipeline_spec_dict or pipeline_spec_dict.get(
-            'kind'
-        ) in {'Workflow', 'WorkflowTemplate', 'CronWorkflow'}:
+        kind = pipeline_spec_dict.get('kind')
+        if kind in NATIVE_KINDS:
+            if platform_spec_dict:
+                raise ValueError(
+                    f'A {kind} stands alone; remove the second YAML document.'
+                )
+            return cls.from_workflow_template(pipeline_spec_dict)
+        if kind == 'CronWorkflow':
             raise ValueError(
-                'Component YAML must use the PipelineSpec IR format. '
-                'Legacy component definitions and Argo Workflows are not supported. '
+                'A CronWorkflow is a schedule, not a component; compile the '
+                'pipeline as a WorkflowTemplate to load it.'
+            )
+        if 'implementation' in pipeline_spec_dict or kind:
+            raise ValueError(
+                'Component YAML must be a WorkflowTemplate compiled by this SDK '
+                'or a PipelineSpec IR component definition. '
+                'Legacy component definitions and other Argo kinds are not supported. '
                 'Rewrite the component with the v2 SDK, or convert legacy '
                 'container YAML to IR with an older KFP v2 SDK before upgrading.'
             )
@@ -846,18 +1027,17 @@ class ComponentSpec:
         return component_spec
 
     def save_to_component_yaml(self, output_file: str) -> None:
-        """Save a portable container definition, without compiling a
-        pipeline."""
+        """Save a portable container definition, or the WorkflowTemplate a
+        component was loaded from, without compiling a pipeline."""
         from pathlib import Path
 
         target = Path(output_file)
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(
-            yaml.safe_dump(
-                json_format.MessageToDict(self.to_pipeline_spec()),
-                sort_keys=False,
-            )
-        )
+        if self.implementation.native is not None:
+            document = self.implementation.native.manifest
+        else:
+            document = json_format.MessageToDict(self.to_pipeline_spec())
+        target.write_text(yaml.safe_dump(document, sort_keys=False))
 
     def to_pipeline_spec(self) -> pipeline_spec_pb2.PipelineSpec:
         """Return the shared schema representation of a container

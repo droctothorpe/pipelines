@@ -52,6 +52,9 @@ def source_nullable(channel, component, graph, seen=None):
     task = graph.pipeline.tasks.get(channel.task_name) if graph else None
     if task is None:
         return False
+    native = task.component_spec.implementation.native
+    if native is not None:
+        return native.output_kinds.get(channel.name, '').startswith('Nullable')
     inner = task.component_spec.implementation.graph
     if not isinstance(inner, structures.CapturedGraph):
         return False

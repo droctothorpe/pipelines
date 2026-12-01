@@ -15,7 +15,10 @@ The two protobuf bindings in `kfp.pipeline_spec` and `kfp.kubernetes` remain sha
 authoring/configuration schemas. `dsl/component_definition.py` serializes portable
 container definitions for the SDK loader/image builder; it does not register tasks,
 compile pipeline IR or contact a server. This is distinct from the removed REST
-API definitions and old pipeline IR builder.
+API definitions and old pipeline IR builder. The same loader accepts a compiled
+WorkflowTemplate: `ComponentSpec.from_workflow_template` rebuilds the interface
+from the compiler's annotations, and the compiler's `inline` copies the templates
+into the manifest that uses them, renumbered like a nested pipeline's.
 
 Artifacts are key-only; Argo's namespace repository chain places them, the
 submitter binds that bucket into the run, and the runtime checks the binding.

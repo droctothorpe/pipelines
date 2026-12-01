@@ -3,7 +3,7 @@ kind: WorkflowTemplate
 metadata:
   labels:
     pipelines.kubeflow.org/pipeline: artifact-previews-disabled
-    pipelines.kubeflow.org/version: cd51a1c29a95
+    pipelines.kubeflow.org/version: 57b1f2823e3b
   annotations:
     pipelines.kubeflow.org/display-name: artifact-previews-disabled
     pipelines.kubeflow.org/description: Write the same native artifacts without generating
@@ -15,7 +15,7 @@ metadata:
     pipelines.kubeflow.org/artifact-bucket: ''
     pipelines.kubeflow.org/artifact-key-prefix: ''
     pipelines.kubeflow.org/artifact-root-binding: v1
-  name: artifact-previews-disabled-cd51a1c29a95
+  name: artifact-previews-disabled-57b1f2823e3b
 spec:
   entrypoint: t0-artifact-previews-disabled
   serviceAccountName: argo-workflow
@@ -163,6 +163,7 @@ spec:
         pipelines.kubeflow.org/output-parameter-types: '{}'
         pipelines.kubeflow.org/cache-policy: '{"component":"create-preview-artifacts","memoize":{"cache":{"configMap":{"name":"kfp-cache"}},"key":"{{=sprig.sha256sum(''2d029191216ea8e2a2a1193b4977631791341fa58e2a780384d227d573dd0300''
           + toJson(inputs.parameters))}}","maxAge":""}}'
+        pipelines.kubeflow.org/output-artifact-types: '{"dataset":"system.Dataset@0.0.1","model":"system.Model@0.0.1"}'
     memoize:
       maxAge: ''
       key: '{{=sprig.sha256sum(''2d029191216ea8e2a2a1193b4977631791341fa58e2a780384d227d573dd0300''
@@ -178,7 +179,7 @@ spec:
   workflowMetadata:
     labels:
       pipelines.kubeflow.org/pipeline: artifact-previews-disabled
-      pipelines.kubeflow.org/version: cd51a1c29a95
+      pipelines.kubeflow.org/version: 57b1f2823e3b
     annotations:
       pipelines.kubeflow.org/storage-state: AVAILABLE
       pipelines.kubeflow.org/artifact-repository: ''

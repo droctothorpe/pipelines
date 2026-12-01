@@ -19,10 +19,11 @@ import unittest
 from typing import Optional
 from unittest import mock
 
+import yaml
 from absl.testing import parameterized
 
 from kfp import compiler, components, dsl
-from kfp.dsl import placeholders
+from kfp.dsl import placeholders, structures
 
 
 @dsl.container_component
@@ -136,18 +137,6 @@ implementation:
         then: [--x, {inputValue: x}]
         else: [--no-x]
 """,
-            """apiVersion: argoproj.io/v1alpha1
-kind: Workflow
-metadata:
-  generateName: legacy-workflow-
-spec:
-  entrypoint: echo
-  templates:
-  - name: echo
-    container:
-      image: alpine
-      command: [echo, hello]
-""",
         ],
     )
     def test_legacy_formats_rejected(self, entrypoint, definition):
@@ -156,6 +145,33 @@ spec:
                 ValueError, 'PipelineSpec IR.*before upgrading'
             ):
                 self.load(entrypoint, definition, directory)
+
+    @parameterized.product(entrypoint=['text', 'file', 'url'])
+    def test_uncompiled_argo_workflow_rejected(self, entrypoint):
+        definition = """apiVersion: argoproj.io/v1alpha1
+kind: Workflow
+metadata:
+  generateName: hand-written-
+spec:
+  entrypoint: echo
+  templates:
+  - name: echo
+    container:
+      image: alpine
+      command: [echo, hello]
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaisesRegex(
+                ValueError,
+                "Workflow 'hand-written-' was not compiled by the KFP SDK",
+            ):
+                self.load(entrypoint, definition, directory)
+
+    def test_cron_workflow_rejected(self):
+        with self.assertRaisesRegex(ValueError, 'CronWorkflow is a schedule'):
+            components.load_component_from_text(
+                'apiVersion: argoproj.io/v1alpha1\nkind: CronWorkflow\n'
+            )
 
     @parameterized.product(entrypoint=['text', 'file', 'url'])
     def test_container_component_round_trip(self, entrypoint):
@@ -204,7 +220,64 @@ spec:
             self.assertEqual(reloaded.component_spec, spec)
 
     @parameterized.product(entrypoint=['text', 'file', 'url'])
-    def test_native_pipeline_is_not_a_container_definition(self, entrypoint):
+    def test_compiled_pipeline_loads_as_component(self, entrypoint):
+        """A WorkflowTemplate the compiler wrote is a component whose interface
+        is the pipeline's; saving it writes the manifest back."""
+
+        @dsl.container_component
+        def echo(message: str, out: dsl.Output[dsl.Dataset]):
+            return dsl.ContainerSpec(
+                image='busybox',
+                command=['sh', '-c', 'echo $0 > $1'],
+                args=[message, out.path],
+            )
+
+        @dsl.pipeline(description='Echoes.')
+        def pipeline(
+            message: str, count: int = 2, note: Optional[str] = None
+        ) -> dsl.Dataset:
+            return echo(message=message).outputs['out']
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, 'pipeline.yaml')
+            compiler.Compiler().compile(pipeline, path)
+            with open(path) as stream:
+                text = stream.read()
+            loaded = self.load(entrypoint, text, directory)
+            spec = loaded.component_spec
+            self.assertEqual(loaded.name, 'pipeline')
+            self.assertEqual(loaded.description, 'Echoes.')
+            self.assertEqual(
+                spec.inputs,
+                {
+                    'message': structures.InputSpec(type='String'),
+                    'count': structures.InputSpec(
+                        type='Integer', default=2, optional=True
+                    ),
+                    'note': structures.InputSpec(
+                        type='String', default=None, optional=True
+                    ),
+                },
+            )
+            self.assertEqual(
+                spec.outputs,
+                {'Output': structures.OutputSpec(type='system.Dataset@0.0.1')},
+            )
+            self.assertEqual(
+                spec.implementation.native.manifest, yaml.safe_load(text)
+            )
+            with self.assertRaisesRegex(ValueError, 'has no PipelineSpec'):
+                loaded.pipeline_spec
+            saved = os.path.join(directory, 'saved.yaml')
+            spec.save_to_component_yaml(saved)
+            reloaded = components.load_component_from_file(saved)
+            self.assertEqual(reloaded.component_spec, spec)
+            with self.assertRaisesRegex(
+                ValueError, 'Only container component definitions'
+            ):
+                pipeline.component_spec.save_to_component_yaml(path)
+
+    def test_workflow_template_stands_alone(self):
         @dsl.container_component
         def echo():
             return dsl.ContainerSpec(image='busybox', command=['true'])
@@ -215,15 +288,13 @@ spec:
 
         with tempfile.TemporaryDirectory() as directory:
             path = os.path.join(directory, 'pipeline.yaml')
-            compiler.Compiler(disable_caching=True).compile(pipeline, path)
+            compiler.Compiler().compile(pipeline, path)
             with open(path) as stream:
                 text = stream.read()
-            with self.assertRaisesRegex(ValueError, 'Component YAML'):
-                self.load(entrypoint, text, directory)
-            with self.assertRaisesRegex(
-                ValueError, 'Only container component definitions'
-            ):
-                pipeline.component_spec.save_to_component_yaml(path)
+            with self.assertRaisesRegex(ValueError, 'stands alone'):
+                components.load_component_from_text(
+                    text + '\n---\nplatforms: {}\n'
+                )
 
     def test_gcs_url(self):
         response = mock.Mock(content=b'not a pipeline')

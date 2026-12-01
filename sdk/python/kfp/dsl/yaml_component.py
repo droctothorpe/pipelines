@@ -40,6 +40,12 @@ class YamlComponent(base_component.BaseComponent):
     @property
     def pipeline_spec(self) -> pipeline_spec_pb2.PipelineSpec:
         """Returns the pipeline spec of the component."""
+        if self.component_spec.implementation.native is not None:
+            raise ValueError(
+                'This component was loaded from an Argo WorkflowTemplate, which '
+                'has no PipelineSpec; the manifest is '
+                'component_spec.implementation.native.manifest.'
+            )
         component_dict = structures.load_documents_from_yaml(
             self.component_yaml
         )[0]
