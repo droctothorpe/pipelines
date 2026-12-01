@@ -38,7 +38,11 @@ def fail():
 @dsl.pipeline(name='native-plugins')
 def tracked(lr: float = 0.01) -> str:
     trained = train(lr=lr).set_caching_options(False)
-    return evaluate(model=trained.outputs['Output']).set_caching_options(False).output
+    return (
+        evaluate(model=trained.outputs['Output'])
+        .set_caching_options(False)
+        .output
+    )
 
 
 @dsl.pipeline(name='native-plugins-failing')
@@ -80,6 +84,26 @@ def mlflow(settings):
     return MLflow(settings.mlflow)
 
 
+@pytest.fixture(scope='module')
+def client(settings, mlflow):
+    """The namespace whose ``kfp-launcher`` configures the plugin: CI
+    configures it for the multi-user tenant only (``KFP_TEST_TENANT``), so the
+    rest of the live suite runs untracked, as a tenant editor; locally the
+    suite's own namespace."""
+    import os
+
+    import kfp
+
+    tenant = os.environ.get('KFP_TEST_TENANT')
+    return support.as_user(
+        kfp.Client(
+            host=settings.host,
+            namespace=tenant or settings.namespace,
+            existing_token=settings.token,
+        )
+    )
+
+
 def _output(run):
     output = run.plugins_output['mlflow']
     return {key: value.value for key, value in output.entries.items()}, output
@@ -100,14 +124,23 @@ def test_configured_plugin_tracks_the_run_and_its_tasks(client, record, mlflow):
     run = client.get_run(submitted.run_id)
     entries, output = _output(run)
     assert output.state == 'PLUGIN_SUCCEEDED', output
-    assert set(entries) == {'experiment_id', 'experiment_name', 'root_run_id', 'run_url'}
+    assert set(entries) == {
+        'experiment_id',
+        'experiment_name',
+        'root_run_id',
+        'run_url',
+    }
     assert entries['experiment_name'] == 'KFP-Default'
     assert entries['run_url'].endswith(
         f'/#/experiments/{entries["experiment_id"]}/runs/{entries["root_run_id"]}'
     )
     # Hook nodes are plugin steps, not pipeline tasks.
-    assert sorted(task.display_name or task.name for task in run.tasks if task.name) == sorted(
-        n['displayName'] for n in support.nodes(raw) if '.hooks.' not in n['name']
+    assert sorted(
+        task.display_name or task.name for task in run.tasks if task.name
+    ) == sorted(
+        n['displayName']
+        for n in support.nodes(raw)
+        if '.hooks.' not in n['name']
     )
     parent = mlflow.get('runs/get', run_id=entries['root_run_id'])['run']
     assert parent['info']['status'] == 'FINISHED'
@@ -120,12 +153,17 @@ def test_configured_plugin_tracks_the_run_and_its_tasks(client, record, mlflow):
     assert sorted(by_name) == ['evaluate', 'train']
     assert all(r['info']['status'] == 'FINISHED' for r in nested), by_name
     training = by_name['train']
-    metrics = {m['key']: m['value'] for m in training['data'].get('metrics', [])}
+    metrics = {
+        m['key']: m['value'] for m in training['data'].get('metrics', [])
+    }
     assert metrics == {'accuracy': 0.9, 'loss': 0.1}
     params = {p['key']: p['value'] for p in training['data'].get('params', [])}
     assert params == {'lr': '0.5'}
     # injectUserEnvVars: the component saw its own nested run id.
-    assert support.node_output(support.node(raw, 'train')) == training['info']['run_id']
+    assert (
+        support.node_output(support.node(raw, 'train'))
+        == training['info']['run_id']
+    )
     record(run_id=submitted.run_id, state=done.state)
 
 
@@ -141,7 +179,9 @@ def test_plugins_input_names_the_experiment_and_can_opt_out(
     assert done.state == 'SUCCEEDED'
     entries, output = _output(client.get_run(submitted.run_id))
     assert entries['experiment_name'] == 'native-plugins-e2e'
-    experiment = mlflow.get('experiments/get-by-name', experiment_name='native-plugins-e2e')
+    experiment = mlflow.get(
+        'experiments/get-by-name', experiment_name='native-plugins-e2e'
+    )
     assert experiment['experiment']['experiment_id'] == entries['experiment_id']
     record(run_id=submitted.run_id, state=done.state)
     opted_out, done = support.run_pipeline(
@@ -155,7 +195,9 @@ def test_plugins_input_names_the_experiment_and_can_opt_out(
 
 
 @pytest.mark.full
-def test_failed_run_closes_parent_and_nested_runs_as_failed(client, record, mlflow):
+def test_failed_run_closes_parent_and_nested_runs_as_failed(
+    client, record, mlflow
+):
     submitted, done = support.run_pipeline(client, failing)
     assert done.state == 'FAILED'
     entries, output = _output(client.get_run(submitted.run_id))

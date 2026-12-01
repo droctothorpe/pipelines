@@ -31,16 +31,14 @@ uv run python samples/argo-native/compile_demo.py --output /tmp/native-version.y
 image_digest=$(docker image inspect kfp-argo-demo:dev --format '{{.Id}}')
 image="kfp-argo-demo:kfp-${image_digest#sha256:}"
 kind load docker-image --name "$cluster" "$image" kfp-argo-ui:test
-# --mlflow adds a tracking server and configures the MLflow run plugin, so the
-# suite can prove stock's plugins_input behavior end to end.
-uv run python samples/argo-native/deploy.py --namespace "$namespace" --ui-image kfp-argo-ui:test --mlflow > /tmp/native-install.yaml
+uv run python samples/argo-native/deploy.py --namespace "$namespace" --ui-image kfp-argo-ui:test > /tmp/native-install.yaml
 # The bundle carries Argo's CRDs and a WorkflowTemplate (the plugin hooks); one
 # apply cannot create both, so the first pass installs the CRDs and the second
 # pass, once they are established, the template.
 kubectl --context "$context" -n "$namespace" apply --server-side -f /tmp/native-install.yaml || true
 kubectl --context "$context" wait --for condition=established --timeout=120s crd/workflowtemplates.argoproj.io
 kubectl --context "$context" -n "$namespace" apply --server-side -f /tmp/native-install.yaml
-for deployment in postgres minio workflow-controller argo-server kfp-argo-ui mlflow; do
+for deployment in postgres minio workflow-controller argo-server kfp-argo-ui; do
   kubectl --context "$context" -n "$namespace" rollout status "deployment/$deployment" --timeout=180s
 done
 kubectl --context "$context" -n "$namespace" apply -f /tmp/native-version.yaml
@@ -58,9 +56,6 @@ forward
 # Argo Server itself, for the direct-Kubernetes client's archive reads.
 argo_port=$((port + 1))
 kubectl --context "$context" -n "$namespace" port-forward svc/argo-server "$argo_port:2746" > /tmp/native-argo-port-forward.log 2>&1 &
-# MLflow, for the plugin test to read back what runs recorded.
-mlflow_port=$((port + 2))
-kubectl --context "$context" -n "$namespace" port-forward svc/mlflow "$mlflow_port:5000" > /tmp/native-mlflow-port-forward.log 2>&1 &
 export ARGO_EDITOR_TOKEN ARGO_READER_TOKEN
 ARGO_EDITOR_TOKEN=$(kubectl --context "$context" -n "$namespace" create token argo-ui-editor --duration=2h)
 ARGO_READER_TOKEN=$(kubectl --context "$context" -n "$namespace" create token argo-ui-reader --duration=2h)
@@ -74,7 +69,6 @@ export ARGO_TOKEN="Bearer $ARGO_EDITOR_TOKEN"
 # image so pods carry this SDK instead of installing it.
 KFP_TEST_HOST="http://127.0.0.1:$port" KFP_TEST_NAMESPACE="$namespace" KFP_TEST_TOKEN="$ARGO_EDITOR_TOKEN" \
   KFP_TEST_IMAGE="$image" KFP_TEST_CONTEXT="$context" KFP_TEST_ARGO_SERVER="https://127.0.0.1:$argo_port" \
-  KFP_TEST_MLFLOW="http://127.0.0.1:$mlflow_port" \
   uv run python -m pytest test/e2e -m 'not prerequisite' -n "${KFP_TEST_WORKERS:-4}" --dist loadfile \
   -p no:randomly --e2e-output /tmp/kfp-e2e -q
 export ARGO_CONTEXT="$context" ARGO_NAMESPACE="$namespace"
@@ -90,9 +84,12 @@ node --test frontend/e2e/deployment.test.mjs
 # is prepared, and the proxy authorizes the user named by the gateway header. The
 # suite sets that header itself, as stock's multi-user tests do.
 tenant=kfp-tenant-a
-uv run python samples/argo-native/deploy.py --namespace "$namespace" --ui-image kfp-argo-ui:test --auth-mode multi-user > /tmp/native-multi-user.yaml
+# --mlflow adds the tracking server here; the plugin is configured for the
+# tenant only after the tenant journeys, so they run untracked like the
+# single-user suite did, and test_plugins.py then proves stock's plugins_input.
+uv run python samples/argo-native/deploy.py --namespace "$namespace" --ui-image kfp-argo-ui:test --auth-mode multi-user --mlflow > /tmp/native-multi-user.yaml
 kubectl --context "$context" -n "$namespace" apply --server-side --force-conflicts -f /tmp/native-multi-user.yaml
-for deployment in workflow-controller argo-server kfp-argo-ui; do
+for deployment in workflow-controller argo-server kfp-argo-ui mlflow; do
   kubectl --context "$context" -n "$namespace" rollout status "deployment/$deployment" --timeout=180s
 done
 kubectl --context "$context" create namespace "$tenant"
@@ -111,3 +108,12 @@ KFP_TEST_HOST="http://127.0.0.1:$port" KFP_TEST_NAMESPACE="$namespace" KFP_TEST_
 # The dashboard journeys, then the stock lifecycle and SDK round trips as a tenant editor.
 ARGO_NAMESPACE="$tenant" ARGO_EDITOR_TOKEN=gateway KFP_TEST_USER=alice@example.com \
   node --test frontend/e2e/multi-user.test.mjs frontend/e2e/pipeline-lifecycle.test.mjs frontend/e2e/sdk-ui-interop.test.mjs
+# Run plugins: configure MLflow for the tenant (its kfp-launcher ConfigMap) and
+# track runs there as a tenant editor, reading MLflow back through a forward.
+uv run python samples/argo-native/deploy.py --namespace "$namespace" --tenant "$tenant" --mlflow | kubectl --context "$context" apply --server-side -f -
+mlflow_port=$((port + 2))
+kubectl --context "$context" -n "$namespace" port-forward svc/mlflow "$mlflow_port:5000" > /tmp/native-mlflow-port-forward.log 2>&1 &
+for _ in $(seq 1 30); do curl -fsS "http://127.0.0.1:$mlflow_port/health" -o /dev/null && break; sleep 1; done
+KFP_TEST_HOST="http://127.0.0.1:$port" KFP_TEST_NAMESPACE="$namespace" KFP_TEST_TOKEN=gateway KFP_TEST_TENANT="$tenant" \
+  KFP_TEST_USER=alice@example.com KFP_TEST_IMAGE="$image" KFP_TEST_MLFLOW="http://127.0.0.1:$mlflow_port" \
+  uv run python -m pytest test/e2e/test_plugins.py -p no:randomly --e2e-output /tmp/kfp-e2e/plugins -q
