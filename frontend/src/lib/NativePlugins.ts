@@ -26,7 +26,7 @@ type Spec = Record<string, any>;
 export type PluginsInput = { mlflow?: { experiment_name?: string; experiment_id?: string; disabled?: boolean } };
 
 export async function namespacePluginConfig(namespace: string): Promise<Spec | undefined> {
-  let config: Spec = {};
+  let config: Spec;
   try {
     config = await (
       await argoRequest(
