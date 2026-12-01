@@ -40,6 +40,8 @@ docker build -f samples/argo-native/Dockerfile.ui -t kfp-argo-ui:dev .
 
 uv run python samples/argo-native/deploy.py > /tmp/kfp-argo-deployment.yaml
 kubectl --context orbstack -n kfp-argo apply --server-side -f /tmp/kfp-argo-deployment.yaml
+# On a fresh cluster the first apply reports the `kfp-plugins` WorkflowTemplate
+# as unknown because Argo's CRDs are not established yet; apply once more.
 kubectl --context orbstack -n kfp-argo rollout status deploy/postgres
 kubectl --context orbstack -n kfp-argo rollout status deploy/minio
 kubectl --context orbstack -n kfp-argo rollout status deploy/workflow-controller

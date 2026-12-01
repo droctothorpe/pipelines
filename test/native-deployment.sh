@@ -34,6 +34,11 @@ kind load docker-image --name "$cluster" "$image" kfp-argo-ui:test
 # --mlflow adds a tracking server and configures the MLflow run plugin, so the
 # suite can prove stock's plugins_input behavior end to end.
 uv run python samples/argo-native/deploy.py --namespace "$namespace" --ui-image kfp-argo-ui:test --mlflow > /tmp/native-install.yaml
+# The bundle carries Argo's CRDs and a WorkflowTemplate (the plugin hooks); one
+# apply cannot create both, so the first pass installs the CRDs and the second
+# pass, once they are established, the template.
+kubectl --context "$context" -n "$namespace" apply --server-side -f /tmp/native-install.yaml || true
+kubectl --context "$context" wait --for condition=established --timeout=120s crd/workflowtemplates.argoproj.io
 kubectl --context "$context" -n "$namespace" apply --server-side -f /tmp/native-install.yaml
 for deployment in postgres minio workflow-controller argo-server kfp-argo-ui mlflow; do
   kubectl --context "$context" -n "$namespace" rollout status "deployment/$deployment" --timeout=180s
