@@ -1,3 +1,35 @@
+### Stock-to-native migration — set aside 2026-12-01
+
+The user wants a migration path for users moving from stock KFP to the native
+stack, as one body of work to pick up after the current pull request. Nothing is
+built yet; A11 in `docs/compatibility.md` still records that no migration exists.
+
+Design sketch agreed as the starting point (a `migrate.py` beside
+`samples/argo-native/deploy.py`, export then import so the stock cluster can be
+decommissioned in between):
+
+- **Export** reads stock's database read-only, per namespace, into one JSON
+  bundle: experiments, runs with their stored workflow manifests
+  (`run_details.WorkflowRuntimeManifest` holds the full Argo workflow with
+  status), recurring runs, and pipeline versions with their IR.
+- **Import** writes a native namespace: experiments become the ConfigMaps native
+  already uses (names, descriptions, creation times kept); runs go into Argo's
+  archive table with native's labels and annotations added and a migrated
+  marker, so they list and render their DAG and node statuses in the UI, with
+  artifacts left where they are in the same bucket; recurring runs become
+  CronWorkflows where a same-named pipeline version has been recompiled and
+  uploaded natively, the rest go in a report.
+- **Pipelines** are the limit: stock stores IR and this fork compiles from
+  Python. Versions are written out as IR files with a report saying to recompile
+  from source.
+
+Decisions still open (recommendation first): source, stock database vs stock
+REST API (the v2 API lacks workflow manifests); runs, import into Argo's archive
+vs experiments and schedules only; pipelines, export IR and recompile vs build an
+IR-to-WorkflowTemplate importer (a large separate effort the fork retired on
+purpose). Export can be built and tested against a stock dump without a native
+cluster, so it is the natural first step.
+
 ### Inventory and commit checkpoint — 2026-11-20
 
 The user requested a comprehensive inventory of confirmed incompatibilities and
