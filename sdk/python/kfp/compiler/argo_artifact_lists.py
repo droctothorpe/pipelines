@@ -8,6 +8,8 @@ import json
 import re
 from pathlib import Path
 
+from kfp.compiler.argo_artifacts import executor_retry_env
+
 MARKER = 'pipelines.kubeflow.org/artifact-list-staging'
 BOUND = 'pipelines.kubeflow.org/staging-secret-volumes'
 INIT = 'kfp-stage-artifacts'
@@ -84,6 +86,9 @@ def add_staging(
             'args': [json.dumps(ports, sort_keys=True)],
             'env': [
                 {'name': 'KFP_STAGING_REPOSITORY', 'value': '{}'},
+                # The controller's executor env reaches only its own init and
+                # wait containers; this one runs argoexec too.
+                *executor_retry_env(),
                 {'name': 'ARGO_DEADLINE', 'value': '0001-01-01T00:00:00Z'},
                 {'name': 'ARGO_WORKFLOW_NAME', 'value': '{{workflow.name}}'},
                 {'name': 'ARGO_WORKFLOW_UID', 'value': '{{workflow.uid}}'},

@@ -149,16 +149,23 @@ def phases(raw):
 
 
 def pods(client, raw):
-    """Pods of a workflow while they exist, through the Kubernetes API."""
+    """Task pods of a workflow while they exist, through the Kubernetes API.
+    Plugin hook pods are not tasks (a namespace with a run plugin configured
+    adds two per run), so they are left out."""
     metadata = raw['metadata']
-    return client._run_api.transport.collection(
-        f'/kubernetes/api/v1/namespaces/{metadata["namespace"]}/pods',
-        params={
-            'labelSelector': 'workflows.argoproj.io/workflow='
-            + metadata['name']
-        },
-        kubernetes=True,
-    )
+    return [
+        pod
+        for pod in client._run_api.transport.collection(
+            f'/kubernetes/api/v1/namespaces/{metadata["namespace"]}/pods',
+            params={
+                'labelSelector': 'workflows.argoproj.io/workflow='
+                + metadata['name']
+            },
+            kubernetes=True,
+        )
+        if 'pipelines.kubeflow.org/plugin-step'
+        not in (pod['metadata'].get('annotations') or {})
+    ]
 
 
 def main_container(pod):

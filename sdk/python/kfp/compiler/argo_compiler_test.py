@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+from typing import List, Optional
 from unittest.mock import patch
 
 import pytest
@@ -308,7 +309,12 @@ def test_retry_normalizes_integral_float_factor_and_duration_aliases(tmp_path):
     assert template['retryStrategy']['backoff']['duration'] == '120s'
 
 
-def test_default_retry_covers_direct_component_failures(tmp_path):
+def test_default_retry_leaves_the_policy_to_argo_as_stock_did(tmp_path):
+    """L21: stock omitted retryPolicy unless set_retry(policy=...) named one,
+    so Argo's OnFailure default applies; artifact I/O is retried in-line by
+    argoexec instead (the staging init container carries the same backoff)."""
+    from kfp.compiler import argo_artifacts
+
     @dsl.pipeline(name='retry-direct-failure')
     def pipeline():
         identity(value=1).set_retry(2)
@@ -321,7 +327,28 @@ def test_default_retry_covers_direct_component_failures(tmp_path):
         if 'container' in template
     )
     assert task['retryStrategy']['limit'] == '2'
-    assert task['retryStrategy']['retryPolicy'] == 'Always'
+    assert 'retryPolicy' not in task['retryStrategy']
+
+    @dsl.component
+    def count_datasets(items: Optional[dsl.Input[List[dsl.Dataset]]] = None) -> int:
+        return len(items or [])
+
+    @dsl.pipeline(name='retry-staged')
+    def staged(items: Optional[dsl.Input[List[dsl.Dataset]]] = None):
+        count_datasets(items=items)
+
+    compiler.Compiler().compile(staged, str(tmp_path / 'staged.yaml'))
+    manifest = yaml.safe_load((tmp_path / 'staged.yaml').read_text())
+    init = next(
+        container
+        for template in manifest['spec']['templates']
+        for container in template.get('initContainers', [])
+        if container['name'] == 'kfp-stage-artifacts'
+    )
+    env = {entry['name']: entry.get('value') for entry in init['env']}
+    assert {
+        name: env[name] for name in argo_artifacts.EXECUTOR_RETRY_ENV
+    } == argo_artifacts.EXECUTOR_RETRY_ENV
 
 
 def test_retry_rejects_fractional_factor(tmp_path):

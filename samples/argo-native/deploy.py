@@ -364,8 +364,14 @@ def resources(
         if resource['kind'] == 'ConfigMap':
             repository_data(resource, namespace, multi_user)
             if metadata['name'] == 'workflow-controller-configmap':
+                # The retry backoff reaches every init and wait container.
+                from kfp.compiler.argo_artifacts import executor_retry_env
+
                 resource['data']['executor'] = yaml.safe_dump(
-                    {'image': f'quay.io/argoproj/argoexec:{VERSION}'}
+                    {
+                        'image': f'quay.io/argoproj/argoexec:{VERSION}',
+                        'env': executor_retry_env(),
+                    }
                 )
                 # Retention is explicit in the test, not racing automatic deletion.
                 resource['data'].pop('retentionPolicy', None)

@@ -22,6 +22,24 @@ ROOT_KEYS = (ROOT, BUCKET, PREFIX, BINDING)
 REPOSITORIES = 'artifact-repositories'
 DEFAULT_REPOSITORY = 'workflows.argoproj.io/default-artifact-repository'
 SCHEMES = {'s3': 's3', 'gcs': 'gs'}
+# argoexec retries every S3/GCS artifact load and save in-line with this
+# backoff (k8s wait.Backoff: attempts, first delay, multiplier, jitter). Argo's
+# default is 5 attempts from 1s at 1.6; eight from 1s at 2 ride out an object
+# store outage of about two minutes before the attempt fails. Stock's launcher
+# did this I/O in the main container, where the task's retry covered it; here
+# it runs in argoexec's init and wait containers, which a retry policy of
+# OnFailure (stock's default) does not retry.
+EXECUTOR_RETRY_ENV = {
+    'EXECUTOR_RETRY_BACKOFF_STEPS': '8',
+    'EXECUTOR_RETRY_BACKOFF_DURATION': '1s',
+    'EXECUTOR_RETRY_BACKOFF_FACTOR': '2',
+    'EXECUTOR_RETRY_BACKOFF_JITTER': '0.5',
+}
+
+
+def executor_retry_env():
+    """Env entries for a container running argoexec."""
+    return [{'name': name, 'value': value} for name, value in EXECUTOR_RETRY_ENV.items()]
 
 
 def reference(annotation):

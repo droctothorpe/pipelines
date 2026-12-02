@@ -321,6 +321,14 @@ def test_multi_user_mode_runs_cluster_wide_and_authorizes_per_user():
     ]
     assert 'endpoint: minio.platform:9000' in repository
     assert 'bucket: argo-artifacts' in repository
+    # argoexec retries artifact loads and saves in-line with this backoff (L21).
+    from kfp.compiler.argo_artifacts import executor_retry_env
+
+    executor = yaml.safe_load(
+        by_kind['ConfigMap']['workflow-controller-configmap']['data']['executor']
+    )
+    assert executor['env'] == executor_retry_env()
+    assert executor['env'][0] == {'name': 'EXECUTOR_RETRY_BACKOFF_STEPS', 'value': '8'}
     proxy = by_kind['ClusterRole']['argo-ui-proxy']
     assert {
         'apiGroups': ['authorization.k8s.io'],

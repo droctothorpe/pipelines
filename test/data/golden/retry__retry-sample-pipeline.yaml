@@ -3,7 +3,7 @@ kind: WorkflowTemplate
 metadata:
   labels:
     pipelines.kubeflow.org/pipeline: retry-random-failures
-    pipelines.kubeflow.org/version: edd211fa538d
+    pipelines.kubeflow.org/version: c35cf26c99e7
   annotations:
     pipelines.kubeflow.org/display-name: retry-random-failures
     pipelines.kubeflow.org/description: The pipeline includes two steps which fail
@@ -15,7 +15,7 @@ metadata:
     pipelines.kubeflow.org/artifact-bucket: ''
     pipelines.kubeflow.org/artifact-key-prefix: ''
     pipelines.kubeflow.org/artifact-root-binding: v1
-  name: retry-random-failures-edd211fa538d
+  name: retry-random-failures-c35cf26c99e7
 spec:
   entrypoint: t0-retry-random-failures
   serviceAccountName: argo-workflow
@@ -106,7 +106,6 @@ spec:
           key: '{{workflow.annotations.pipelines.kubeflow.org/artifact-key-prefix}}{{workflow.uid}}/{{pod.name}}/kfp-metadata.json'
     retryStrategy:
       limit: '10'
-      retryPolicy: Always
       backoff:
         duration: 0s
         factor: '2'
@@ -116,11 +115,11 @@ spec:
         pipelines.kubeflow.org/component-type: RUNTIME
         pipelines.kubeflow.org/input-parameter-types: '{"exit_codes":"String"}'
         pipelines.kubeflow.org/output-parameter-types: '{}'
-        pipelines.kubeflow.org/cache-policy: '{"component":"random-failure-op","memoize":{"cache":{"configMap":{"name":"kfp-cache"}},"key":"{{=sprig.sha256sum(''6ab9202f94cc2068275b49243b96a5fde7e1a34f3800685f3740968e2e0fdb36''
+        pipelines.kubeflow.org/cache-policy: '{"component":"random-failure-op","memoize":{"cache":{"configMap":{"name":"kfp-cache"}},"key":"{{=sprig.sha256sum(''12704cfa57398be51f810dfd38526013f8ea1c14ef444b6124e970bb8a588c4e''
           + toJson(inputs.parameters))}}","maxAge":""}}'
     memoize:
       maxAge: ''
-      key: '{{=sprig.sha256sum(''6ab9202f94cc2068275b49243b96a5fde7e1a34f3800685f3740968e2e0fdb36''
+      key: '{{=sprig.sha256sum(''12704cfa57398be51f810dfd38526013f8ea1c14ef444b6124e970bb8a588c4e''
         + toJson(inputs.parameters))}}'
       cache:
         configMap:
@@ -190,7 +189,6 @@ spec:
           key: '{{workflow.annotations.pipelines.kubeflow.org/artifact-key-prefix}}{{workflow.uid}}/{{pod.name}}/kfp-metadata.json'
     retryStrategy:
       limit: '5'
-      retryPolicy: Always
       backoff:
         duration: 0s
         factor: '2'
@@ -200,11 +198,11 @@ spec:
         pipelines.kubeflow.org/component-type: RUNTIME
         pipelines.kubeflow.org/input-parameter-types: '{"exit_codes":"String"}'
         pipelines.kubeflow.org/output-parameter-types: '{}'
-        pipelines.kubeflow.org/cache-policy: '{"component":"random-failure-op","memoize":{"cache":{"configMap":{"name":"kfp-cache"}},"key":"{{=sprig.sha256sum(''28cad84c705d4cfba5b53fc9aeb36a88b069a213cf9a2daaf5051b9735e19c33''
+        pipelines.kubeflow.org/cache-policy: '{"component":"random-failure-op","memoize":{"cache":{"configMap":{"name":"kfp-cache"}},"key":"{{=sprig.sha256sum(''aac069753426e3e113ae9f1def41dbca373405fdf30e0f4d96a136ff5df455a4''
           + toJson(inputs.parameters))}}","maxAge":""}}'
     memoize:
       maxAge: ''
-      key: '{{=sprig.sha256sum(''28cad84c705d4cfba5b53fc9aeb36a88b069a213cf9a2daaf5051b9735e19c33''
+      key: '{{=sprig.sha256sum(''aac069753426e3e113ae9f1def41dbca373405fdf30e0f4d96a136ff5df455a4''
         + toJson(inputs.parameters))}}'
       cache:
         configMap:
@@ -217,7 +215,7 @@ spec:
   workflowMetadata:
     labels:
       pipelines.kubeflow.org/pipeline: retry-random-failures
-      pipelines.kubeflow.org/version: edd211fa538d
+      pipelines.kubeflow.org/version: c35cf26c99e7
     annotations:
       pipelines.kubeflow.org/storage-state: AVAILABLE
       pipelines.kubeflow.org/artifact-repository: ''

@@ -157,16 +157,20 @@ def _retry_strategy(retry):
         raise ValueError(
             'Argo requires a positive integer backoff_factor; use e.g. 2 or 2.0, not a fractional factor.'
         )
-    return {
+    strategy = {
         'limit': str(count),
-        # Direct component exits are Failed, not KFP driver errors.
-        'retryPolicy': retry.policy or 'Always',
         'backoff': {
             'duration': f'{structures.convert_duration_to_seconds(retry.backoff_duration or "0s")}s',
             'factor': str(int(factor)),
             'maxDuration': f'{structures.convert_duration_to_seconds(retry.backoff_max_duration or "3600s")}s',
         },
     }
+    # As stock: no policy unless set_retry(policy=...) names one, so Argo's
+    # OnFailure default retries container exits only. Artifact I/O failures
+    # are errors, retried in-line by argoexec (argo_artifacts.EXECUTOR_RETRY_ENV).
+    if retry.policy:
+        strategy['retryPolicy'] = retry.policy
+    return strategy
 
 
 def local_image_reference(image: str, digest: str) -> str:
