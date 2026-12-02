@@ -3,7 +3,7 @@ kind: WorkflowTemplate
 metadata:
   labels:
     pipelines.kubeflow.org/pipeline: caching-pipeline
-    pipelines.kubeflow.org/version: 007f503a65cb
+    pipelines.kubeflow.org/version: 62513b815c7d
   annotations:
     pipelines.kubeflow.org/display-name: caching-pipeline
     pipelines.kubeflow.org/description: ''
@@ -14,7 +14,7 @@ metadata:
     pipelines.kubeflow.org/artifact-bucket: ''
     pipelines.kubeflow.org/artifact-key-prefix: ''
     pipelines.kubeflow.org/artifact-root-binding: v1
-  name: caching-pipeline-007f503a65cb
+  name: caching-pipeline-62513b815c7d
 spec:
   entrypoint: t0-caching-pipeline
   serviceAccountName: argo-workflow
@@ -127,10 +127,13 @@ spec:
     "KFP_PLUGINS", "value", fromJSON(workflow.annotations.json)["pipelines.kubeflow.org/plugins"])],
     flatten(map(values(fromJSON(fromJSON(workflow.annotations.json)["pipelines.kubeflow.org/plugins"])),
     {#.env ?? []}))) : []))]))}}'
+  podMetadata:
+    annotations:
+      sidecar.istio.io/inject: 'false'
   workflowMetadata:
     labels:
       pipelines.kubeflow.org/pipeline: caching-pipeline
-      pipelines.kubeflow.org/version: 007f503a65cb
+      pipelines.kubeflow.org/version: 62513b815c7d
     annotations:
       pipelines.kubeflow.org/storage-state: AVAILABLE
       pipelines.kubeflow.org/artifact-repository: ''

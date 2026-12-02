@@ -76,17 +76,21 @@ jobs:
           - k8s_version: v1.34.8
             python: '3.12'
             argo_version: ''
+          # Stock's multi-user legs ran behind Istio with the Kubeflow profile
+          # controller; this leg installs both from the community distribution.
           - k8s_version: v1.36.1
             python: '3.13'
             argo_version: ''
+            istio: 'true'
           # Stock also ran its end-to-end suites on the previous Argo minor.
           - k8s_version: v1.36.1
             python: '3.13'
             argo_version: v4.0.13
-    name: deployment (K8s ${{ matrix.k8s_version }}, Python ${{ matrix.python }}${{ matrix.argo_version && format(', Argo {0}', matrix.argo_version) || '' }})
+    name: deployment (K8s ${{ matrix.k8s_version }}, Python ${{ matrix.python }}${{ matrix.argo_version && format(', Argo {0}', matrix.argo_version) || '' }}${{ matrix.istio && ', Istio' || '' }})
     env:
       KFP_TEST_K8S_VERSION: ${{ matrix.k8s_version }}
       KFP_ARGO_VERSION: ${{ matrix.argo_version }}
+      KFP_TEST_ISTIO: ${{ matrix.istio }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:

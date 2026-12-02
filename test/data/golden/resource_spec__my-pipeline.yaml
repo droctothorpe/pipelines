@@ -3,7 +3,7 @@ kind: WorkflowTemplate
 metadata:
   labels:
     pipelines.kubeflow.org/pipeline: pipeline-with-resource-spec
-    pipelines.kubeflow.org/version: bf537c46f93a
+    pipelines.kubeflow.org/version: 0d364d40e7f2
   annotations:
     pipelines.kubeflow.org/display-name: pipeline-with-resource-spec
     pipelines.kubeflow.org/description: A pipeline with resource specification.
@@ -14,7 +14,7 @@ metadata:
     pipelines.kubeflow.org/artifact-bucket: ''
     pipelines.kubeflow.org/artifact-key-prefix: ''
     pipelines.kubeflow.org/artifact-root-binding: v1
-  name: pipeline-with-resource-spec-bf537c46f93a
+  name: pipeline-with-resource-spec-0d364d40e7f2
 spec:
   entrypoint: t0-pipeline-with-resource-spec
   serviceAccountName: argo-workflow
@@ -129,10 +129,13 @@ spec:
     "KFP_PLUGINS", "value", fromJSON(workflow.annotations.json)["pipelines.kubeflow.org/plugins"])],
     flatten(map(values(fromJSON(fromJSON(workflow.annotations.json)["pipelines.kubeflow.org/plugins"])),
     {#.env ?? []}))) : []))]))}}'
+  podMetadata:
+    annotations:
+      sidecar.istio.io/inject: 'false'
   workflowMetadata:
     labels:
       pipelines.kubeflow.org/pipeline: pipeline-with-resource-spec
-      pipelines.kubeflow.org/version: bf537c46f93a
+      pipelines.kubeflow.org/version: 0d364d40e7f2
     annotations:
       pipelines.kubeflow.org/storage-state: AVAILABLE
       pipelines.kubeflow.org/artifact-repository: ''

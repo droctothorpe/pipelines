@@ -7,6 +7,12 @@ on stock's Kubernetes matrix (`kindest/node` v1.33.12, v1.34.8 and v1.36.1, pass
 stock's `e2e-test-frontend.yml` and `kfp-sdk-client-tests.yml`). A third leg runs the
 newest Kubernetes on the previous Argo minor (`KFP_ARGO_VERSION`, read by `deploy.py`
 and the CLI install step), as stock's end-to-end matrix did.
+The newest-Kubernetes leg also sets `KFP_TEST_ISTIO=true`: after the single-user and
+tenant suites it installs Istio and the Kubeflow profile controller from the community
+distribution at the revision stock's CI pins, redeploys the UI behind the Kubeflow
+gateway, creates a Profile and runs the multi-user suites through the ingress gateway,
+as stock's multi-user legs did. `KFP_TEST_ISTIO_ONLY=true` skips the earlier suites to
+iterate on that phase on a local Kind cluster.
 The aggregate `ci-passed` job requires all native jobs to succeed. Backend/Go image
 producers, old integration matrices, releases and merge-queue automation are
 retired; external branch-protection rules are not changed by this code cleanup.

@@ -24,6 +24,11 @@ cleanup() {
     echo "::group::Cluster diagnostics"
     kubectl --context "$context" -n "$namespace" get pods,workflows,events || true
     kubectl --context "$context" -n "$namespace" logs deployment/workflow-controller --tail=100 || true
+    if [[ "${KFP_TEST_ISTIO:-}" == "true" ]]; then
+      kubectl --context "$context" -n istio-system get pods || true
+      kubectl --context "$context" -n kubeflow get pods,profiles.kubeflow.org || true
+      kubectl --context "$context" -n kubeflow logs -l app.kubernetes.io/name=profile-controller --tail=50 || true
+    fi
     echo "::endgroup::"
   fi
   kind delete cluster --name "$cluster"
@@ -79,6 +84,13 @@ if [[ ${GITHUB_ACTIONS:-} == true ]]; then
 fi
 export ARGO_SERVER="127.0.0.1:$port" ARGO_UI_URL="http://127.0.0.1:$port" ARGO_BASE_HREF=/argo ARGO_HTTP1=true ARGO_SECURE=false
 export ARGO_TOKEN="Bearer $ARGO_EDITOR_TOKEN"
+export ARGO_CONTEXT="$context" ARGO_NAMESPACE="$namespace"
+export ARGO_VERSION_NAME
+ARGO_VERSION_NAME=$(uv run python -c "import yaml; print(yaml.safe_load(open('/tmp/native-version.yaml'))['metadata']['name'])")
+export PLAYWRIGHT_CHANNEL=${PLAYWRIGHT_CHANNEL:-chromium}
+# KFP_TEST_ISTIO_ONLY=true skips the single-user and tenant suites to iterate on
+# the mesh phase below; CI runs everything.
+if [[ "${KFP_TEST_ISTIO_ONLY:-}" != "true" ]]; then
 # The live suite, SDK end to end against this cluster: everything but cases that
 # need hardware or credentials, in parallel, with the content-addressed demo
 # image so pods carry this SDK instead of installing it.
@@ -86,14 +98,11 @@ KFP_TEST_HOST="http://127.0.0.1:$port" KFP_TEST_NAMESPACE="$namespace" KFP_TEST_
   KFP_TEST_IMAGE="$image" KFP_TEST_CONTEXT="$context" KFP_TEST_ARGO_SERVER="https://127.0.0.1:$argo_port" \
   uv run python -m pytest test/e2e -m 'not prerequisite' -n "${KFP_TEST_WORKERS:-4}" --dist loadfile \
   -p no:randomly --e2e-output /tmp/kfp-e2e -q
-export ARGO_CONTEXT="$context" ARGO_NAMESPACE="$namespace"
-export ARGO_VERSION_NAME
-ARGO_VERSION_NAME=$(uv run python -c "import yaml; print(yaml.safe_load(open('/tmp/native-version.yaml'))['metadata']['name'])")
-export PLAYWRIGHT_CHANNEL=${PLAYWRIGHT_CHANNEL:-chromium}
 # The live browser suite shares the cluster and its SDK-created fixtures, then
 # the deployment acceptance test runs alone because it restarts services.
 (cd frontend && npm run test:e2e)
 node --test frontend/e2e/deployment.test.mjs
+fi
 
 # Multi-user mode on the same cluster: Argo runs cluster-wide, a tenant namespace
 # is prepared, and the proxy authorizes the user named by the gateway header. The
@@ -107,6 +116,7 @@ kubectl --context "$context" -n "$namespace" apply --server-side --force-conflic
 for deployment in workflow-controller argo-server kfp-argo-ui mlflow; do
   kubectl --context "$context" -n "$namespace" rollout status "deployment/$deployment" --timeout=180s
 done
+if [[ "${KFP_TEST_ISTIO_ONLY:-}" != "true" ]]; then
 kubectl --context "$context" create namespace "$tenant"
 uv run python samples/argo-native/deploy.py --namespace "$namespace" --tenant "$tenant" | kubectl --context "$context" apply --server-side -f -
 kubectl --context "$context" apply -f test/e2e/multi-user-roles.yaml
@@ -132,3 +142,104 @@ for _ in $(seq 1 30); do curl -fsS "http://127.0.0.1:$mlflow_port/health" -o /de
 KFP_TEST_HOST="http://127.0.0.1:$port" KFP_TEST_NAMESPACE="$namespace" KFP_TEST_TOKEN=gateway KFP_TEST_TENANT="$tenant" \
   KFP_TEST_USER=alice@example.com KFP_TEST_IMAGE="$image" KFP_TEST_MLFLOW="http://127.0.0.1:$mlflow_port" \
   uv run python -m pytest test/e2e/test_plugins.py -p no:randomly --e2e-output /tmp/kfp-e2e/plugins -q
+fi
+
+# Stock's multi-user legs ran behind Istio with the Kubeflow profile controller
+# creating the tenant from a Profile, both installed from the community
+# distribution at a pinned revision (stock's deploy-kfp.sh). KFP_TEST_ISTIO=true
+# does the same here: the UI joins the mesh behind the Kubeflow gateway, a
+# Profile's namespace gets the tenant bundle, the tenant suites run through the
+# ingress gateway as the profile's owner, and a request that bypasses the
+# gateway with a forged identity header is refused by the mesh.
+if [[ "${KFP_TEST_ISTIO:-}" == "true" ]]; then
+distribution=https://github.com/kubeflow/community-distribution
+manifests_sha=2b97be072f7d8889a2404c00fcaac2027bdac17c
+established() {
+  for _ in $(seq 1 60); do
+    if kubectl --context "$context" wait --for condition=established --timeout=5s "crd/$1" 2>/dev/null; then return; fi
+    sleep 2
+  done
+  return 1
+}
+kubectl --context "$context" apply -k "$distribution/common/istio/istio-crds/base?ref=$manifests_sha"
+established gateways.networking.istio.io
+established authorizationpolicies.security.istio.io
+kubectl --context "$context" apply -k "$distribution/common/istio/istio-namespace/base?ref=$manifests_sha"
+# The install places mesh resources in the kubeflow namespace as well.
+kubectl --context "$context" create namespace kubeflow --dry-run=client -o yaml | kubectl --context "$context" apply -f -
+kubectl --context "$context" apply -k "$distribution/common/istio/istio-install/base?ref=$manifests_sha"
+kubectl --context "$context" -n istio-system rollout status deployment/istiod --timeout=300s
+kubectl --context "$context" -n istio-system rollout status deployment/istio-ingressgateway --timeout=300s
+# Kubeflow's aggregating roles, the kubeflow-gateway, and the profile controller.
+kubectl --context "$context" apply -k "$distribution/common/kubeflow-roles/base?ref=$manifests_sha"
+kubectl --context "$context" apply -k "$distribution/common/istio/kubeflow-istio-resources/base?ref=$manifests_sha"
+kubectl --context "$context" apply -k "$distribution/applications/dashboard/upstream/profile-controller/overlays/kubeflow?ref=$manifests_sha"
+established profiles.kubeflow.org
+for _ in $(seq 1 60); do
+  if kubectl --context "$context" -n kubeflow wait --for=condition=Ready pods -l app.kubernetes.io/name=profile-controller --timeout=5s 2>/dev/null; then break; fi
+  sleep 5
+done
+kubectl --context "$context" -n kubeflow get pods -l app.kubernetes.io/name=profile-controller
+# The UI behind the gateway, with a sidecar enforcing the ingress-only policy.
+gateway=kubeflow/kubeflow-gateway
+uv run python samples/argo-native/deploy.py --namespace "$namespace" --ui-image kfp-argo-ui:test --auth-mode multi-user --mlflow --istio-gateway "$gateway" > /tmp/native-istio.yaml
+kubectl --context "$context" -n "$namespace" apply --server-side --force-conflicts -f /tmp/native-istio.yaml
+kubectl --context "$context" -n "$namespace" rollout status deployment/kfp-argo-ui --timeout=180s
+# A Kubeflow Profile: the controller creates the namespace and its owner's
+# bindings; the tenant bundle is applied to it as a platform would (L17).
+profile=kubeflow-user-example-com
+owner=user@example.com
+kubectl --context "$context" apply -f - <<MANIFEST
+apiVersion: kubeflow.org/v1beta1
+kind: Profile
+metadata:
+  name: $profile
+spec:
+  owner:
+    kind: User
+    name: $owner
+MANIFEST
+for _ in $(seq 1 60); do
+  if kubectl --context "$context" -n "$profile" get rolebinding namespaceAdmin >/dev/null 2>&1; then break; fi
+  sleep 5
+done
+kubectl --context "$context" -n "$profile" get rolebinding namespaceAdmin
+uv run python samples/argo-native/deploy.py --namespace "$namespace" --tenant "$profile" | kubectl --context "$context" apply --server-side -f -
+kubectl --context "$context" -n "$profile" apply -f - <<MANIFEST
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: bob-view
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: kubeflow-view
+subjects:
+  - kind: User
+    name: bob@example.com
+    apiGroup: rbac.authorization.k8s.io
+MANIFEST
+kubectl --context "$context" -n "$namespace" exec deploy/minio -- mkdir -p "/data/$profile"
+kubectl --context "$context" -n "$profile" get configmap artifact-repositories -o json \
+  | sed "s/bucket: argo-artifacts/bucket: $profile/g" \
+  | kubectl --context "$context" -n "$profile" apply --server-side --force-conflicts -f -
+# Through the ingress gateway, at the dashboard's /pipeline prefix.
+gateway_port=$((port + 3))
+kubectl --context "$context" -n istio-system port-forward svc/istio-ingressgateway "$gateway_port:80" > /tmp/native-gateway-port-forward.log 2>&1 &
+for _ in $(seq 1 60); do
+  if curl -fsS -H "kubeflow-userid: $owner" "http://127.0.0.1:$gateway_port/pipeline/argo.html" -o /dev/null; then break; fi
+  sleep 2
+done
+KFP_TEST_HOST="http://127.0.0.1:$gateway_port/pipeline" KFP_TEST_NAMESPACE="$namespace" KFP_TEST_TOKEN=gateway \
+  KFP_TEST_TENANT="$profile" KFP_TEST_EDITOR_USER="$owner" KFP_TEST_IMAGE="$image" \
+  uv run python -m pytest test/e2e/test_multi_user.py -p no:randomly --e2e-output /tmp/kfp-e2e/istio -q
+ARGO_UI_URL="http://127.0.0.1:$gateway_port/pipeline" ARGO_NAMESPACE="$profile" ARGO_EDITOR_TOKEN=gateway KFP_TEST_USER="$owner" \
+  node --test frontend/e2e/multi-user.test.mjs
+# Bypassing the gateway from inside the cluster with a forged header: the UI's
+# sidecar admits only the ingress gateway's identity.
+forged=$(kubectl --context "$context" -n "$profile" run forged-header --rm -i --restart=Never --quiet \
+  --image=curlimages/curl:8.14.1 -- -s -o /dev/null -w '%{http_code}' -H "kubeflow-userid: $owner" \
+  "http://kfp-argo-ui.$namespace.svc.cluster.local/argo/api/v1/workflows/$profile" || true)
+echo "forged header from inside the cluster: HTTP $forged"
+[[ "$forged" == "403" ]]
+fi

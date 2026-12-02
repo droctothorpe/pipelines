@@ -496,7 +496,14 @@ def resources(
             'spec': {
                 'selector': {'matchLabels': {'app': 'kfp-argo-ui'}},
                 'template': {
-                    'metadata': {'labels': {'app': 'kfp-argo-ui'}},
+                    'metadata': {
+                        'labels': {
+                            'app': 'kfp-argo-ui',
+                            # The AuthorizationPolicy admitting only the
+                            # gateway is enforced by this pod's sidecar.
+                            **({'sidecar.istio.io/inject': 'true'} if gateway else {}),
+                        }
+                    },
                     'spec': {
                         'serviceAccountName': 'argo-ui-proxy',
                         'containers': [
@@ -539,7 +546,8 @@ def resources(
             'metadata': {'name': 'kfp-argo-ui', 'namespace': namespace},
             'spec': {
                 'selector': {'app': 'kfp-argo-ui'},
-                'ports': [{'port': 80, 'targetPort': 8080}],
+                # Named for the mesh's protocol selection.
+                'ports': [{'name': 'http', 'port': 80, 'targetPort': 8080}],
             },
         }
     )

@@ -149,8 +149,9 @@ What changes:
 - `--istio-gateway NAMESPACE/NAME` adds the VirtualService that serves the UI at
   `/pipeline` (the path the central dashboard links to) and an AuthorizationPolicy
   admitting only the ingress gateway (`--ingress-principal`), so nobody inside the
-  mesh can forge the header. The UI namespace needs sidecar injection for the
-  policy to apply. Kubeflow's default dashboard links (`/pipeline/#/pipelines`,
+  mesh can forge the header. The UI pod is labelled for sidecar injection so the
+  policy applies without labelling the namespace; pipeline pods opt out of
+  injection, as stock's did. Kubeflow's default dashboard links (`/pipeline/#/pipelines`,
   `#/experiments`, `#/runs`, `#/recurringruns`, `#/artifacts`) work unchanged.
 - The UI takes its namespace from the central dashboard's namespace selector
   (the `iframe-connected`/`namespace-selected` protocol of the dashboard's client

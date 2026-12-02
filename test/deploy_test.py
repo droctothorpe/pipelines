@@ -391,6 +391,9 @@ def test_multi_user_gateway_serves_pipeline_prefix_from_the_ingress_only():
     assert virtual_service['metadata']['namespace'] == 'platform'
     route = virtual_service['spec']['http'][0]
     assert virtual_service['spec']['gateways'] == ['kubeflow/kubeflow-gateway']
+    # The policy below applies through the UI pod's own sidecar.
+    ui = next(r for r in result if r['kind'] == 'Deployment' and r['metadata']['name'] == 'kfp-argo-ui')
+    assert ui['spec']['template']['metadata']['labels']['sidecar.istio.io/inject'] == 'true'
     assert route['match'] == [{'uri': {'prefix': '/pipeline'}}]
     assert route['route'][0]['destination'] == {
         'host': 'kfp-argo-ui.platform.svc.cluster.local',

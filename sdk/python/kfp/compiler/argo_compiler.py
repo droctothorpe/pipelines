@@ -88,6 +88,9 @@ def _ref(scope, name):
     return '{{' + scope + '.' + name + '}}'
 
 
+ISTIO_INJECT = 'sidecar.istio.io/inject'
+
+
 def _annotate_artifact_types(annotations, spec):
     """Record artifact port types so a loaded manifest keeps its interface."""
     for ports, key in (
@@ -2034,6 +2037,9 @@ def compile_argo(
             if key in native.spec:
                 spec[key] = copy.deepcopy(native.spec[key])
     spec['podSpecPatch'] = argo_plugins.pod_patch(workspace=bool(workspace))
+    # As stock: pipeline pods run to completion and opt out of a service
+    # mesh's sidecar injection (Kubeflow profile namespaces may enable it).
+    spec['podMetadata'] = {'annotations': {ISTIO_INJECT: 'false'}}
     name = _name(pipeline_name or component.name)[:48]
     version = hashlib.sha256(_json(spec).encode()).hexdigest()[:12]
     metadata = {

@@ -3,7 +3,7 @@ kind: WorkflowTemplate
 metadata:
   labels:
     pipelines.kubeflow.org/pipeline: pipeline-with-loop-static
-    pipelines.kubeflow.org/version: d5154517ea7b
+    pipelines.kubeflow.org/version: 36f3ef374aff
   annotations:
     pipelines.kubeflow.org/display-name: pipeline-with-loop-static
     pipelines.kubeflow.org/description: ''
@@ -14,7 +14,7 @@ metadata:
     pipelines.kubeflow.org/artifact-bucket: ''
     pipelines.kubeflow.org/artifact-key-prefix: ''
     pipelines.kubeflow.org/artifact-root-binding: v1
-  name: pipeline-with-loop-static-d5154517ea7b
+  name: pipeline-with-loop-static-36f3ef374aff
 spec:
   entrypoint: t0-root
   serviceAccountName: argo-workflow
@@ -331,10 +331,13 @@ spec:
     "KFP_PLUGINS", "value", fromJSON(workflow.annotations.json)["pipelines.kubeflow.org/plugins"])],
     flatten(map(values(fromJSON(fromJSON(workflow.annotations.json)["pipelines.kubeflow.org/plugins"])),
     {#.env ?? []}))) : []))]))}}'
+  podMetadata:
+    annotations:
+      sidecar.istio.io/inject: 'false'
   workflowMetadata:
     labels:
       pipelines.kubeflow.org/pipeline: pipeline-with-loop-static
-      pipelines.kubeflow.org/version: d5154517ea7b
+      pipelines.kubeflow.org/version: 36f3ef374aff
     annotations:
       pipelines.kubeflow.org/storage-state: AVAILABLE
       pipelines.kubeflow.org/artifact-repository: ''

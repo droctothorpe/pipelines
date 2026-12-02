@@ -3,7 +3,7 @@ kind: WorkflowTemplate
 metadata:
   labels:
     pipelines.kubeflow.org/pipeline: multiple-outputs-pipeline
-    pipelines.kubeflow.org/version: e8cbee82d036
+    pipelines.kubeflow.org/version: 305604b1ed5b
   annotations:
     pipelines.kubeflow.org/display-name: multiple-outputs-pipeline
     pipelines.kubeflow.org/description: Sample pipeline to showcase multiple outputs
@@ -14,7 +14,7 @@ metadata:
     pipelines.kubeflow.org/artifact-bucket: ''
     pipelines.kubeflow.org/artifact-key-prefix: ''
     pipelines.kubeflow.org/artifact-root-binding: v1
-  name: multiple-outputs-pipeline-e8cbee82d036
+  name: multiple-outputs-pipeline-305604b1ed5b
 spec:
   entrypoint: t0-multiple-outputs-pipeline
   serviceAccountName: argo-workflow
@@ -332,10 +332,13 @@ spec:
     "KFP_PLUGINS", "value", fromJSON(workflow.annotations.json)["pipelines.kubeflow.org/plugins"])],
     flatten(map(values(fromJSON(fromJSON(workflow.annotations.json)["pipelines.kubeflow.org/plugins"])),
     {#.env ?? []}))) : []))]))}}'
+  podMetadata:
+    annotations:
+      sidecar.istio.io/inject: 'false'
   workflowMetadata:
     labels:
       pipelines.kubeflow.org/pipeline: multiple-outputs-pipeline
-      pipelines.kubeflow.org/version: e8cbee82d036
+      pipelines.kubeflow.org/version: 305604b1ed5b
     annotations:
       pipelines.kubeflow.org/storage-state: AVAILABLE
       pipelines.kubeflow.org/artifact-repository: ''

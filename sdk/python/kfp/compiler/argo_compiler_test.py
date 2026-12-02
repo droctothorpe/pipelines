@@ -309,6 +309,23 @@ def test_retry_normalizes_integral_float_factor_and_duration_aliases(tmp_path):
     assert template['retryStrategy']['backoff']['duration'] == '120s'
 
 
+def test_pods_opt_out_of_istio_sidecar_injection_as_stock_did(tmp_path):
+    """Stock set sidecar.istio.io/inject=false on every pipeline pod, since a
+    Kubeflow profile namespace may inject sidecars and a pod that runs to
+    completion cannot finish with one. Workflow-level pod metadata reaches
+    every pod, hooks included, and is not part of any cache identity."""
+
+    @dsl.pipeline(name='mesh')
+    def pipeline():
+        identity(value=1)
+
+    compiler.Compiler().compile(pipeline, str(tmp_path / 'mesh.yaml'))
+    manifest = yaml.safe_load((tmp_path / 'mesh.yaml').read_text())
+    assert manifest['spec']['podMetadata'] == {
+        'annotations': {'sidecar.istio.io/inject': 'false'}
+    }
+
+
 def test_default_retry_leaves_the_policy_to_argo_as_stock_did(tmp_path):
     """L21: stock omitted retryPolicy unless set_retry(policy=...) named one,
     so Argo's OnFailure default applies; artifact I/O is retried in-line by
