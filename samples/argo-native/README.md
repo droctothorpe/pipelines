@@ -192,13 +192,19 @@ bound bucket with the repository Argo staged and fails loudly on a mismatch, so
 a package submitted by hand with a stale root cannot record URIs that point
 nowhere.
 
-## Run plugins (MLflow)
+## Run plugins
 
-Stock's run plugins (`plugins_input` on run creation; the MLflow plugin is the
-one that exists) work from the namespace's `kfp-launcher` ConfigMap, the same
-place stock's multi-user deployments configured them. Put the plugin block under
-the key `plugins.mlflow`; the native stack has no API-server `config.json` to
-fall back on, so `endpoint` is required here:
+Stock's run plugins (`plugins_input` on run creation) are an in-process
+registry of handlers compiled into stock's API server, driver and launcher;
+MLflow is the only handler stock ships. The native stack mirrors that: the
+runtime handlers are registered in `kfp/dsl/argo_plugins.py` (`HANDLERS`), each
+with a submission twin in `kfp/client/_plugins.py` (`SUBMITTERS`) and
+`frontend/src/lib/NativePlugins.ts`, and the MLflow handler is the one shipped.
+A plugin is enabled for a namespace by a `plugins.<name>` key in its
+`kfp-launcher` ConfigMap, the same place stock's multi-user deployments
+configured them; a key whose name has no registered handler is refused at
+submission, as is `plugins_input` for one. The native stack has no API-server
+`config.json` to fall back on, so the MLflow `endpoint` is required here:
 
 ```yaml
 apiVersion: v1
@@ -219,28 +225,34 @@ data:
     }
 ```
 
-The settings are stock's (`authType` `kubernetes`, `bearer`, `basic-auth` or
-`none`; `credentialSecretRef` keys read from the fixed `kfp-mlflow-credentials`
-Secret; `workspacesEnabled`, `experimentDescription`, `kfpBaseURL`,
-`kfpRunURLPathTemplate`, `mlflowBaseURL`, `mlflowUIPathPrefix`,
-`injectUserEnvVars`). Once the block exists every run in the namespace is
-tracked unless its `plugins_input` says `{"mlflow": {"disabled": true}}`;
-`experiment_name` and `experiment_id` override the default experiment per run.
-`deploy.py --mlflow` adds a tracking server and this ConfigMap to a deployment,
-which is what CI uses.
+The MLflow settings are stock's (`authType` `kubernetes`, `bearer`, `basic-auth`
+or `none`; `credentialSecretRef` keys read from the fixed
+`kfp-mlflow-credentials` Secret; `workspacesEnabled`, `experimentDescription`,
+`kfpBaseURL`, `kfpRunURLPathTemplate`, `mlflowBaseURL`, `mlflowUIPathPrefix`,
+`injectUserEnvVars`). Once a block exists every run in the namespace uses that
+plugin unless its `plugins_input` says `{"<name>": {"disabled": true}}`; for
+MLflow, `experiment_name` and `experiment_id` override the default experiment
+per run. `deploy.py --mlflow` adds a tracking server and this ConfigMap to a
+deployment, which is what CI uses.
 
-What runs where: the SDK client and the UI resolve the ConfigMap at submission
-and set the `pipelines.kubeflow.org/plugins` annotation plus two Argo workflow
-hooks. The hooks run the `kfp-plugins` WorkflowTemplate that `deploy.py`
-installs in every pipeline namespace: a start pod opens the parent MLflow run
-(its outputs become `plugins_output`) and an exit pod closes it with the run's
-status. Every pod receives the configuration through the compiled pod patch,
-and the embedded bridge opens a nested MLflow run per Python component, injects
-`MLFLOW_RUN_ID`, `MLFLOW_TRACKING_URI` and `MLFLOW_EXPERIMENT_ID` into user
-code when `injectUserEnvVars` is set, and records the task's inputs, scalar
-metrics and status, as stock's launcher did. Hook pods are not pipeline tasks;
-run listings and the graph leave them out. See `docs/compatibility.md` (C57 and
-its L rows) for what differs from stock.
+What runs where: the SDK client and the UI resolve the ConfigMap at submission,
+bind every configured plugin in name order and set the
+`pipelines.kubeflow.org/plugins` annotation (bound blocks keyed by plugin name)
+plus two Argo workflow hooks. The hooks run the `kfp-plugins` WorkflowTemplate
+that `deploy.py` installs in every pipeline namespace: a start pod dispatches
+run start to every bound handler and writes the `plugins_output` map (a plugin
+that fails is `PLUGIN_FAILED` with its message and the run proceeds, as stock's
+run creation continued past a failing plugin), and an exit pod dispatches run
+end with the workflow's status. Every pod receives the configuration and the
+plugins' credential env through the compiled pod patch, and the embedded bridge
+dispatches task start and end around each Python component; for MLflow that is
+a nested run per task, `MLFLOW_RUN_ID`, `MLFLOW_TRACKING_URI` and
+`MLFLOW_EXPERIMENT_ID` injected into user code when `injectUserEnvVars` is set,
+and the task's inputs, scalar metrics and status recorded, as stock's launcher
+did. Hook pods are not pipeline tasks; run listings and the graph leave them
+out. Adding a handler changes the runtime blob, so every cache identity moves
+with it (as with any runtime change). See `docs/compatibility.md` (C57 and its
+L rows) for what differs from stock.
 
 ## Compile and submit
 

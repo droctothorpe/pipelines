@@ -1516,12 +1516,36 @@ def _hook_node(workflow, phase='Succeeded', outputs=None):
             'name': f'{name}.hooks.kfp-plugins-start',
             'type': 'Pod',
             'phase': phase,
-            'templateRef': {'name': 'kfp-plugins', 'template': 'kfp-plugins-start'},
+            'templateRef': {
+                'name': 'kfp-plugins',
+                'template': 'kfp-plugins-start',
+            },
+            # The start hook writes stock's plugins_output map as one parameter.
             'outputs': {
                 'parameters': [
-                    {'name': key, 'value': value}
-                    for key, value in (outputs or {}).items()
+                    {
+                        'name': 'plugins-output',
+                        'value': json.dumps(
+                            {
+                                'mlflow': {
+                                    'entries': {
+                                        key: {
+                                            'value': value,
+                                            'renderType': 'URL',
+                                        }
+                                        if key == 'run_url'
+                                        else {'value': value}
+                                        for key, value in outputs.items()
+                                    },
+                                    'state': 'PLUGIN_SUCCEEDED',
+                                    'stateMessage': '',
+                                }
+                            }
+                        ),
+                    }
                 ]
+                if outputs
+                else []
             },
         },
     }
@@ -1595,10 +1619,15 @@ def test_plugins_disabled_or_unconfigured(native_api, native_store):
     client, _, requests_seen = native_api
     # No namespace configuration and no input: an ordinary run.
     client.create_run_from_pipeline_func(
-        stock_program, arguments={'value': 'x'}, run_name='plain', namespace='team'
+        stock_program,
+        arguments={'value': 'x'},
+        run_name='plain',
+        namespace='team',
     )
     plain = requests_seen[-1][2]['json']['workflow']
-    assert 'pipelines.kubeflow.org/plugins' not in plain['metadata']['annotations']
+    assert (
+        'pipelines.kubeflow.org/plugins' not in plain['metadata']['annotations']
+    )
     assert 'hooks' not in plain['spec']
     assert client.get_run(plain['metadata']['uid']).plugins_output is None
     # Input for an unconfigured plugin is an error, as stock failed run creation.
@@ -1619,9 +1648,14 @@ def test_plugins_disabled_or_unconfigured(native_api, native_store):
         plugins_input={'mlflow': {'disabled': True}},
     )
     opted_out = requests_seen[-1][2]['json']['workflow']
-    assert 'pipelines.kubeflow.org/plugins' not in opted_out['metadata']['annotations']
+    assert (
+        'pipelines.kubeflow.org/plugins'
+        not in opted_out['metadata']['annotations']
+    )
     assert 'hooks' not in opted_out['spec']
-    with pytest.raises(server_api.ApiException, match='Unsupported plugins_input'):
+    with pytest.raises(
+        server_api.ApiException, match='Unsupported plugins_input'
+    ):
         client.create_run_from_pipeline_func(
             stock_program,
             arguments={'value': 'x'},
@@ -1631,7 +1665,9 @@ def test_plugins_disabled_or_unconfigured(native_api, native_store):
         )
 
 
-def test_plugins_credentials_reference_the_fixed_secret(native_api, native_store):
+def test_plugins_credentials_reference_the_fixed_secret(
+    native_api, native_store
+):
     launcher = copy.deepcopy(LAUNCHER_MLFLOW)
     launcher['data']['plugins.mlflow'] = json.dumps(
         {
@@ -1649,7 +1685,10 @@ def test_plugins_credentials_reference_the_fixed_secret(native_api, native_store
     native_store['maps']['kfp-launcher'] = launcher
     client, _, requests_seen = native_api
     client.create_run_from_pipeline_func(
-        stock_program, arguments={'value': 'x'}, run_name='basic', namespace='team'
+        stock_program,
+        arguments={'value': 'x'},
+        run_name='basic',
+        namespace='team',
     )
     payload = json.loads(
         requests_seen[-1][2]['json']['workflow']['metadata']['annotations'][
@@ -1661,27 +1700,44 @@ def test_plugins_credentials_reference_the_fixed_secret(native_api, native_store
         {
             'name': 'MLFLOW_TRACKING_USERNAME',
             'valueFrom': {
-                'secretKeyRef': {'name': 'kfp-mlflow-credentials', 'key': 'username'}
+                'secretKeyRef': {
+                    'name': 'kfp-mlflow-credentials',
+                    'key': 'username',
+                }
             },
         },
         {
             'name': 'MLFLOW_TRACKING_PASSWORD',
             'valueFrom': {
-                'secretKeyRef': {'name': 'kfp-mlflow-credentials', 'key': 'password'}
+                'secretKeyRef': {
+                    'name': 'kfp-mlflow-credentials',
+                    'key': 'password',
+                }
             },
         },
     ]
     launcher['data']['plugins.mlflow'] = json.dumps(
-        {'endpoint': 'https://mlflow.example', 'settings': {'authType': 'bearer'}}
+        {
+            'endpoint': 'https://mlflow.example',
+            'settings': {'authType': 'bearer'},
+        }
     )
     with pytest.raises(server_api.ApiException, match='tokenKey is required'):
         client.create_run_from_pipeline_func(
-            stock_program, arguments={'value': 'x'}, run_name='bearer', namespace='team'
+            stock_program,
+            arguments={'value': 'x'},
+            run_name='bearer',
+            namespace='team',
         )
     # Stock's default auth is kubernetes with workspaces mapped to the namespace.
-    launcher['data']['plugins.mlflow'] = json.dumps({'endpoint': 'https://mlflow.example'})
+    launcher['data']['plugins.mlflow'] = json.dumps(
+        {'endpoint': 'https://mlflow.example'}
+    )
     client.create_run_from_pipeline_func(
-        stock_program, arguments={'value': 'x'}, run_name='k8s', namespace='team'
+        stock_program,
+        arguments={'value': 'x'},
+        run_name='k8s',
+        namespace='team',
     )
     payload = json.loads(
         requests_seen[-1][2]['json']['workflow']['metadata']['annotations'][

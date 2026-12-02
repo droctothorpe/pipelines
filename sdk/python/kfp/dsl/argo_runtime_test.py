@@ -616,7 +616,10 @@ def test_bridge_runs_the_task_plugin_hooks_around_the_function(
             'settings': {'authType': 'none', 'injectUserEnvVars': True},
         }
         run = {'uid': 'wf-1', 'namespace': 'ns', 'display_name': 'nightly'}
-        parent = argo_plugins.start(config, run, str(tmp_path / 'hook'))
+        outputs = argo_plugins.start(
+            {'mlflow': config}, run, str(tmp_path / 'hook')
+        )
+        parent = outputs['mlflow']['entries']['root_run_id']['value']
         monkeypatch.setenv('KFP_PLUGINS', json.dumps({'mlflow': config}))
         for key, value in [
             ('KFP_ARGO_RUN_UID', 'wf-1'),
@@ -655,7 +658,7 @@ def test_bridge_runs_the_task_plugin_hooks_around_the_function(
         assert len(nested) == 1
         (nested,) = nested
         tags = {t['key']: t['value'] for t in nested['data']['tags']}
-        assert tags['mlflow.parentRunId'] == parent['root_run_id']
+        assert tags['mlflow.parentRunId'] == parent
         assert seen['run_id'] == nested['info']['run_id']
         assert nested['info']['status'] == 'FINISHED'
         (batch,) = server.batches
@@ -674,7 +677,9 @@ def test_bridge_runs_the_task_plugin_hooks_around_the_function(
         }
         monkeypatch.setenv('KFP_ARGO_NODE_NAME', 'wf-1.crash')
         with pytest.raises(ValueError, match='boom'):
-            argo_runtime.execute(crash, contract, [{'name': 'lr', 'value': '0.1'}])
+            argo_runtime.execute(
+                crash, contract, [{'name': 'lr', 'value': '0.1'}]
+            )
         failed = next(
             r for r in server.runs.values() if r['info']['run_name'] == 'crash'
         )

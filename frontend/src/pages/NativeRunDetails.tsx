@@ -35,7 +35,7 @@ import {
   enc,
   downloadArtifact,
 } from 'src/lib/NativeUi';
-import { pluginsOutput } from 'src/lib/NativePlugins';
+import { pluginsOutput, pluginSummary } from 'src/lib/NativePlugins';
 import { formatDateString, hasFinishedV2 } from 'src/lib/UiUtils';
 import { formatTaskElapsed } from 'src/lib/v2/RunTaskTiming';
 import type { LayerFlowElement } from 'src/lib/v2/FlowTypes';
@@ -232,16 +232,11 @@ export default function NativeRunDetails() {
                   ['Namespace', namespace],
                   ['Workflow', run.metadata.name],
                   ['Pipeline Version', run.spec.workflowTemplateRef?.name || '-'],
-                  // Stock stored plugins_output on the run; the MLflow link is its useful entry.
-                  ...(pluginsOutput(run)
-                    ? [
-                        [
-                          'MLflow run',
-                          pluginsOutput(run)!.mlflow.entries.run_url ||
-                            pluginsOutput(run)!.mlflow.state,
-                        ] as [string, string],
-                      ]
-                    : []),
+                  // Stock stored plugins_output on the run; a plugin's link is its useful entry.
+                  ...Object.entries(pluginsOutput(run) || {}).map(
+                    ([name, output]) =>
+                      [`Plugin: ${name}`, pluginSummary(output)] as [string, string],
+                  ),
                 ]}
               />
               <DetailsTable

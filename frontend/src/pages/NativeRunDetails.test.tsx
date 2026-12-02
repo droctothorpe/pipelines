@@ -481,7 +481,23 @@ describe('tabs', () => {
               type: 'Pod',
               phase: 'Succeeded',
               outputs: {
-                parameters: [{ name: 'run_url', value: 'http://mlflow/#/experiments/1/runs/r' }],
+                parameters: [
+                  {
+                    name: 'plugins-output',
+                    value: JSON.stringify({
+                      mlflow: {
+                        entries: {
+                          run_url: {
+                            value: 'http://mlflow/#/experiments/1/runs/r',
+                            renderType: 'URL',
+                          },
+                        },
+                        state: 'PLUGIN_SUCCEEDED',
+                        stateMessage: '',
+                      },
+                    }),
+                  },
+                ],
               },
             },
           },
@@ -490,7 +506,7 @@ describe('tabs', () => {
     });
     await loaded();
     await click('Detail');
-    expect(screen.getByText('MLflow run')).toBeInTheDocument();
+    expect(screen.getByText('Plugin: mlflow')).toBeInTheDocument();
     expect(screen.getByText('http://mlflow/#/experiments/1/runs/r')).toBeInTheDocument();
   });
 

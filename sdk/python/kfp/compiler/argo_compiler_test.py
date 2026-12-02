@@ -1653,15 +1653,23 @@ def test_pod_patch_carries_plugin_env_and_the_contract_names_the_task(tmp_path):
     compiler.Compiler().compile(pipeline, str(tmp_path / 'pipeline.yaml'))
     manifest = yaml.safe_load((tmp_path / 'pipeline.yaml').read_text())
     patch = manifest['spec']['podSpecPatch']
-    assert patch.startswith('{{=toJson(sprig.dict("containers", [sprig.dict("name", "main", "env", (')
-    assert '"pipelines.kubeflow.org/plugins" in fromJSON(workflow.annotations.json)' in patch
+    assert patch.startswith(
+        '{{=toJson(sprig.dict("containers", [sprig.dict("name", "main", "env", ('
+    )
+    assert (
+        '"pipelines.kubeflow.org/plugins" in fromJSON(workflow.annotations.json)'
+        in patch
+    )
     assert 'sprig.dict("name", "KFP_PLUGINS", "value"' in patch
-    assert '?.mlflow?.env ?? []' in patch
+    # Every bound plugin's credential env, not one plugin's by name.
+    assert 'flatten(map(values(fromJSON(' in patch
+    assert '.mlflow' not in patch
     assert 'volumes' not in patch
     assert patch == argo_plugins.pod_patch()
     # No hook templates travel with the pipeline; the deployment installs them.
     assert not any(
-        t['name'].startswith('kfp-plugins') for t in manifest['spec']['templates']
+        t['name'].startswith('kfp-plugins')
+        for t in manifest['spec']['templates']
     )
     task = next(t for t in manifest['spec']['templates'] if 'container' in t)
     assert {'name': 'KFP_ARGO_NODE_NAME', 'value': '{{node.name}}'} in task[
@@ -1729,17 +1737,26 @@ def test_plugin_hook_templates_and_shared_workflow_template():
             'KFP_PIPELINE_VERSION_ID',
         ]
     assert start['container']['command'][3:] == ['start']
-    assert [p['name'] for p in start['outputs']['parameters']] == [
-        'experiment_id',
-        'experiment_name',
-        'root_run_id',
-        'run_url',
+    # One JSON document for every plugin's output, stock's plugins_output map.
+    assert start['outputs']['parameters'] == [
+        {
+            'name': 'plugins-output',
+            'valueFrom': {'path': '/tmp/kfp_plugins/plugins-output'},
+        }
     ]
     assert exit_['container']['command'][3:] == ['exit', '{{workflow.status}}']
     assert argo_plugins.hooks() == {
         'kfp-plugins-start': {
             'expression': 'workflow.status == "Running"',
-            'templateRef': {'name': 'kfp-plugins', 'template': 'kfp-plugins-start'},
+            'templateRef': {
+                'name': 'kfp-plugins',
+                'template': 'kfp-plugins-start',
+            },
         },
-        'exit': {'templateRef': {'name': 'kfp-plugins', 'template': 'kfp-plugins-exit'}},
+        'exit': {
+            'templateRef': {
+                'name': 'kfp-plugins',
+                'template': 'kfp-plugins-exit',
+            }
+        },
     }

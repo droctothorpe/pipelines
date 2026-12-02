@@ -1,15 +1,16 @@
 # Copyright 2026 The Kubeflow Authors
 # SPDX-License-Identifier: Apache-2.0
-"""Compiled support for run plugins (stock's ``plugins_input``): the pod
-patch that hands a run's plugin configuration to its pods, and the two hook
-templates the deployment installs once per namespace as the ``kfp-plugins``
+"""Compiled support for run plugins (stock's ``plugins_input``): the pod patch
+that hands a run's plugin configuration to its pods, and the two hook templates
+the deployment installs once per namespace as the ``kfp-plugins``
 WorkflowTemplate.
 
-Nothing here decides whether a run uses a plugin. The client or UI resolves
-the namespace's ``kfp-launcher`` ConfigMap at submission and, when the MLflow
-plugin is configured, sets the ``pipelines.kubeflow.org/plugins`` annotation
-and Argo workflow hooks referencing the shared templates. A run without the
-annotation gets no hook nodes and an empty patch.
+Nothing here decides which plugins a run uses. The client or UI resolves
+the namespace's ``kfp-launcher`` ConfigMap at submission and, when any
+registered plugin is configured, sets the ``pipelines.kubeflow.org/plugins``
+annotation (bound blocks keyed by plugin name) and Argo workflow hooks
+referencing the shared templates; one hook pod dispatches to every bound
+plugin. A run without the annotation gets no hook nodes and an empty patch.
 """
 
 import base64
@@ -59,7 +60,10 @@ def hook_templates():
             + ANNOTATIONS
             + "['pipelines.kubeflow.org/display-name'] ?? workflow.name}}",
         },
-        {'name': 'KFP_PIPELINE_ID', 'value': _label('pipelines.kubeflow.org/pipeline')},
+        {
+            'name': 'KFP_PIPELINE_ID',
+            'value': _label('pipelines.kubeflow.org/pipeline'),
+        },
         {
             'name': 'KFP_PIPELINE_VERSION_ID',
             'value': _label('pipelines.kubeflow.org/version-id'),
@@ -72,7 +76,9 @@ def hook_templates():
             'metadata': {'annotations': {STEP_ANNOTATION: 'true'}},
             # The workspace patch reads this input on every pod; hooks mount nothing.
             'inputs': {
-                'parameters': [{'name': 'kfp-workspace-strings', 'default': '[]'}]
+                'parameters': [
+                    {'name': 'kfp-workspace-strings', 'default': '[]'}
+                ]
             },
             'container': {
                 'image': IMAGE,
@@ -90,10 +96,11 @@ def hook_templates():
             ['start'],
             [
                 {
-                    'name': key,
-                    'valueFrom': {'path': f'{runtime.OUTPUT_DIRECTORY}/{key}'},
+                    'name': runtime.OUTPUT_PARAMETER,
+                    'valueFrom': {
+                        'path': f'{runtime.OUTPUT_DIRECTORY}/{runtime.OUTPUT_PARAMETER}'
+                    },
                 }
-                for key in runtime.OUTPUTS
             ],
         ),
         template(EXIT_TEMPLATE, ['exit', '{{workflow.status}}']),
@@ -127,22 +134,19 @@ def workflow_template(namespace):
     }
 
 
-# The plugin configuration and the credential env entries the submission
-# prepared, or nothing when the run carries no plugin annotation.
+# The plugin configuration and the env entries the submission bound for every
+# plugin, or nothing when the run carries no plugin annotation.
+_PLUGIN_ANNOTATION = ANNOTATIONS + '[' + json.dumps(ANNOTATION) + ']'
 _PLUGIN_ENV = (
     '('
     + json.dumps(ANNOTATION)
     + ' in '
     + ANNOTATIONS
     + ' ? concat([sprig.dict("name", "KFP_PLUGINS", "value", '
-    + ANNOTATIONS
-    + '['
-    + json.dumps(ANNOTATION)
-    + '])], fromJSON('
-    + ANNOTATIONS
-    + '['
-    + json.dumps(ANNOTATION)
-    + '])?.mlflow?.env ?? []) : [])'
+    + _PLUGIN_ANNOTATION
+    + ')], flatten(map(values(fromJSON('
+    + _PLUGIN_ANNOTATION
+    + ')), {#.env ?? []}))) : [])'
 )
 
 

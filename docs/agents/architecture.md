@@ -25,13 +25,17 @@ contact a server.
 Artifacts are key-only; Argo's namespace repository chain places them, the
 submitter binds that bucket into the run, and the runtime checks the binding.
 
-Run plugins follow the same shape: the submitter (client or UI) resolves
-`plugins.mlflow` from the namespace's `kfp-launcher` ConfigMap into the
-`pipelines.kubeflow.org/plugins` annotation and two Argo workflow hooks; the
-hooks run the shared `kfp-plugins` WorkflowTemplate the deployment installs; the
-compiled workflow-level pod patch turns the annotation into `KFP_PLUGINS` env for
-every pod; and the bridge does the per-task MLflow work (`dsl/argo_plugins.py`,
-stdlib only, embedded like the runtime).
+Run plugins follow the same shape and mirror stock's in-process handler
+registry: the submitter (client `_plugins.py` or UI `NativePlugins.ts`) binds
+every `plugins.<name>` block of the namespace's `kfp-launcher` ConfigMap that has
+a registered submitter into the `pipelines.kubeflow.org/plugins` annotation
+(keyed by plugin name) and two Argo workflow hooks; the hooks run the shared
+`kfp-plugins` WorkflowTemplate the deployment installs, whose pods dispatch run
+start and end to every handler in `dsl/argo_plugins.py` (`HANDLERS`, stdlib
+only, embedded like the runtime); the compiled workflow-level pod patch turns the
+annotation into `KFP_PLUGINS` env plus every plugin's credential env for every
+pod; and the bridge dispatches task start and end. A new plugin is a `Handler`
+subclass registered there with a `Submitter` twin in the client and the UI.
 
 The browser reads Kubernetes ConfigMaps for experiments and Argo resources for
 versions, runs and schedules. Argo Server provides hydrated/offloaded status and
