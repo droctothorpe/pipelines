@@ -82,6 +82,9 @@ def prepare(parameters, ports, repository):
             declaration if isinstance(declaration, str) else declaration['type']
         )
         single = isinstance(declaration, dict) and declaration.get('single')
+        if values['kfp-meta-' + port] == 'null':
+            # An omitted optional list: no manifest entry, the runtime passes None.
+            continue
         items = records(values['kfp-meta-' + port])
         if single:
             if len(items) != 1:

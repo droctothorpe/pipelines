@@ -175,16 +175,29 @@ spec:
 
     @parameterized.product(entrypoint=['text', 'file', 'url'])
     def test_container_component_round_trip(self, entrypoint):
+        """``save_to_component_yaml`` writes a WorkflowTemplate whose one
+        template declares every port; loading it gives the same interface."""
         with tempfile.TemporaryDirectory() as directory:
             path = os.path.join(directory, 'compiled.yaml')
             round_trip_component.component_spec.save_to_component_yaml(path)
             with open(path) as f:
-                loaded = self.load(entrypoint, f.read(), directory)
-
+                text = f.read()
+            manifest = yaml.safe_load(text)
+            self.assertEqual(manifest['kind'], 'WorkflowTemplate')
+            # One pod; the integer output adds a scalar-validation wrapper.
             self.assertEqual(
-                loaded.pipeline_spec, round_trip_component.pipeline_spec
+                len(
+                    [
+                        t
+                        for t in manifest['spec']['templates']
+                        if 'container' in t
+                    ]
+                ),
+                1,
             )
+            loaded = self.load(entrypoint, text, directory)
             spec = loaded.component_spec
+            self.assertIsNotNone(spec.implementation.native)
             self.assertEqual(
                 spec.inputs, round_trip_component.component_spec.inputs
             )
@@ -207,17 +220,45 @@ spec:
             }.items():
                 self.assertEqual(spec.inputs[name].default, expected)
                 self.assertTrue(spec.inputs[name].optional)
-            self.assertEqual(
-                spec.implementation.container.args,
-                [
-                    placeholders.convert_command_line_element_to_string(arg)
-                    for arg in round_trip_component.component_spec.implementation.container.args
-                ],
-            )
             loaded.component_spec.save_to_component_yaml(path)
             reloaded = components.load_component_from_file(path)
-            self.assertEqual(reloaded.pipeline_spec, loaded.pipeline_spec)
             self.assertEqual(reloaded.component_spec, spec)
+
+    @parameterized.product(entrypoint=['text', 'file', 'url'])
+    def test_pipeline_spec_ir_still_loads(self, entrypoint):
+        """Third-party and older component files are PipelineSpec IR; they load
+        with the interface and container they declare."""
+        from google.protobuf import json_format
+
+        from kfp.dsl import component_definition
+
+        text = yaml.safe_dump(
+            json_format.MessageToDict(
+                component_definition.serialize(
+                    round_trip_component.component_spec
+                )
+            ),
+            sort_keys=False,
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            loaded = self.load(entrypoint, text, directory)
+        spec = loaded.component_spec
+        self.assertEqual(
+            spec.inputs, round_trip_component.component_spec.inputs
+        )
+        self.assertEqual(
+            spec.outputs, round_trip_component.component_spec.outputs
+        )
+        self.assertEqual(
+            spec.implementation.container.args,
+            [
+                placeholders.convert_command_line_element_to_string(arg)
+                for arg in round_trip_component.component_spec.implementation.container.args
+            ],
+        )
+        self.assertEqual(
+            loaded.pipeline_spec.pipeline_info.name, 'round-trip-component'
+        )
 
     @parameterized.product(entrypoint=['text', 'file', 'url'])
     def test_compiled_pipeline_loads_as_component(self, entrypoint):

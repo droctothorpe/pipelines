@@ -82,7 +82,8 @@ class StructuresTest(parameterized.TestCase):
             )
 
     def test_simple_component_spec_save_to_component_yaml(self):
-        # tests writing old style (less verbose) and reading in new style (more verbose)
+        # Saved as a WorkflowTemplate; the interface reads back, the
+        # implementation is the compiled template.
         original_component_spec = structures.ComponentSpec(
             name='component_1',
             implementation=structures.Implementation(
@@ -117,7 +118,19 @@ class StructuresTest(parameterized.TestCase):
                 contents
             )
 
-        self.assertEqual(original_component_spec, new_component_spec)
+        self.assertEqual(new_component_spec.name, original_component_spec.name)
+        self.assertEqual(
+            new_component_spec.inputs, original_component_spec.inputs
+        )
+        self.assertEqual(
+            new_component_spec.outputs, original_component_spec.outputs
+        )
+        self.assertEqual(
+            new_component_spec.implementation.native.container_template[
+                'container'
+            ]['image'],
+            'alpine',
+        )
 
     def test_simple_component_spec_load_from_v2_component_yaml(self):
         component_yaml_v2 = textwrap.dedent("""\

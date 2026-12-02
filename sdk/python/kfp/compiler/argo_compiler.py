@@ -88,16 +88,59 @@ def _ref(scope, name):
     return '{{' + scope + '.' + name + '}}'
 
 
-def _annotate_artifact_outputs(annotations, spec):
-    """Record output artifact types so a loaded manifest keeps its
-    interface."""
-    types = {
-        name: port.type
-        for name, port in (spec.outputs or {}).items()
-        if not structures.spec_type_is_parameter(port.type)
-    }
-    if types:
-        annotations[structures.OUTPUT_ARTIFACT_TYPES_ANNOTATION] = _json(types)
+def _annotate_artifact_types(annotations, spec):
+    """Record artifact port types so a loaded manifest keeps its interface."""
+    for ports, key in (
+        (spec.inputs, structures.INPUT_ARTIFACT_TYPES_ANNOTATION),
+        (spec.outputs, structures.OUTPUT_ARTIFACT_TYPES_ANNOTATION),
+    ):
+        types = {
+            name: port.type
+            for name, port in (ports or {}).items()
+            if not structures.spec_type_is_parameter(port.type)
+        }
+        if types:
+            annotations[key] = _json(types)
+
+
+def _resources(resources):
+    """A container's resource block from the task's ResourceSpec."""
+    resources = dataclasses.asdict(resources)
+    rendered = {}
+    for suffix, target in [('request', 'requests'), ('limit', 'limits')]:
+        values = {
+            kind: resources[kind + '_' + suffix]
+            for kind in ('cpu', 'memory')
+            if resources[kind + '_' + suffix] is not None
+        }
+        if values:
+            rendered[target] = values
+    if resources['accelerator_count'] or resources['accelerator_type']:
+        if (
+            not resources['accelerator_type']
+            or not resources['accelerator_count']
+        ):
+            raise ValueError(
+                'Set both accelerator type and count for native GPU resources.'
+            )
+        rendered.setdefault('limits', {})[resources['accelerator_type']] = (
+            resources['accelerator_count']
+        )
+    return rendered
+
+
+def _retarget_cache(template, config_map):
+    """Point an inlined template's memoize at this compile's cache
+    ConfigMap."""
+    for holder in (template.get('memoize'), None):
+        if holder:
+            holder['cache'] = {'configMap': {'name': config_map}}
+    annotations = template.get('metadata', {}).get('annotations', {})
+    policy = annotations.get('pipelines.kubeflow.org/cache-policy')
+    if policy:
+        decoded = json.loads(policy)
+        decoded['memoize']['cache'] = {'configMap': {'name': config_map}}
+        annotations['pipelines.kubeflow.org/cache-policy'] = _json(decoded)
 
 
 def _retry_strategy(retry):
@@ -156,6 +199,9 @@ class _Compiler:
         # Optional root artifact inputs defaulting to None: absent at run time,
         # as they were in stock, whose run API carried no artifact values.
         self.absent_root_artifacts = set()
+        # Compiling a component definition (save_to_component_yaml): every
+        # input is declared, bound or not, so the manifest can be reused.
+        self.definition = False
         self.root_annotations = root_annotations(options.artifact_repository)
         self.prefix = reference(PREFIX)
         self.uri = reference(ROOT)
@@ -286,7 +332,7 @@ class _Compiler:
                         }
                     )
                 )
-                _annotate_artifact_outputs(annotations, component_spec)
+                _annotate_artifact_types(annotations, component_spec)
                 returned = argo_parameters.output_mapping(graph)
                 annotations['pipelines.kubeflow.org/output-parameter-types'] = (
                     _json(
@@ -343,29 +389,6 @@ class _Compiler:
                 'loaded WorkflowTemplate cannot share with the pipeline using it; '
                 'load it from its Python source instead.'
             )
-        # Settings the compiler applies while building pods cannot reach
-        # templates that are already compiled; say so rather than drop them.
-        enclosing = self.nested_tasks + ([task] if task else [])
-        for label, unsupported in (
-            (
-                'Kubernetes settings',
-                [
-                    t.name
-                    for t in enclosing
-                    if t.platform_config.get('kubernetes')
-                ],
-            ),
-            (
-                'A custom cache key',
-                [t.name for t in enclosing if t._task_spec.cache_key],
-            ),
-        ):
-            if unsupported:
-                raise ValueError(
-                    f'{label} on {unsupported} cannot be applied to '
-                    f'{component_spec.name!r}, a loaded WorkflowTemplate whose '
-                    'pods are already compiled; set them before compiling it.'
-                )
         templates = copy.deepcopy(native.spec['templates'])
         names = {}
         for template in templates:
@@ -382,31 +405,117 @@ class _Compiler:
                 item['template'] = names[item['template']]
             if caching_off:
                 template.pop('memoize', None)
+            _retarget_cache(template, self.options.cache_config_map)
         entrypoint = next(
             template
             for template in templates
             if template['name'] == names[native.spec['entrypoint']]
         )
         if task is not None:
-            if task._task_spec.display_name:
-                entrypoint.setdefault('metadata', {}).setdefault(
-                    'annotations', {}
-                )[
-                    'workflows.argoproj.io/display-name'
-                ] = task._task_spec.display_name
-            if task._task_spec.retry_policy:
-                if 'container' in entrypoint:
-                    entrypoint['retryStrategy'] = _retry_strategy(
-                        task._task_spec.retry_policy
-                    )
-                else:
-                    warnings.warn(
-                        f'Retry policy on nested pipeline task {task.name!r} is ignored, as in stock KFP: '
-                        'a sub-pipeline is not retried as a whole. Set retries on its inner tasks.',
-                        stacklevel=2,
-                    )
+            self._inline_settings(component_spec, task, entrypoint, templates)
         self.templates.extend(templates)
         return entrypoint['name']
+
+    def _inline_settings(self, component_spec, task, entrypoint, templates):
+        """Apply the task's settings to a loaded template's entrypoint.
+
+        A single container (a saved component) takes every pod-level
+        setting a fresh leaf would, applied to the compiled container. A
+        DAG (a saved pipeline) takes what a nested Python pipeline
+        takes; pod settings cannot reach its already-compiled inner
+        templates, so they are refused rather than dropped.
+        """
+        annotations = entrypoint.setdefault('metadata', {}).setdefault(
+            'annotations', {}
+        )
+        if task._task_spec.display_name:
+            annotations['workflows.argoproj.io/display-name'] = (
+                task._task_spec.display_name
+            )
+        pods = [t for t in templates if 'container' in t]
+        pod = pods[0] if len(pods) == 1 else None
+        enclosing = self.nested_tasks + [task]
+        scope = [
+            outer._task_spec.cache_key
+            for outer in self.nested_tasks
+            if outer._task_spec.cache_key
+        ]
+        if pod is None:
+            unsupported = {
+                'Kubernetes settings': [
+                    t.name
+                    for t in enclosing
+                    if t.platform_config.get('kubernetes')
+                ],
+                'A custom cache key': [
+                    t.name for t in enclosing if t._task_spec.cache_key
+                ],
+            }
+            for label, names in unsupported.items():
+                if names:
+                    raise ValueError(
+                        f'{label} on {names} cannot be applied to '
+                        f'{component_spec.name!r}, a loaded pipeline whose pods '
+                        'are already compiled; set them on its tasks before compiling it.'
+                    )
+            if task._task_spec.retry_policy:
+                warnings.warn(
+                    f'Retry policy on nested pipeline task {task.name!r} is ignored, as in stock KFP: '
+                    'a sub-pipeline is not retried as a whole. Set retries on its inner tasks.',
+                    stacklevel=2,
+                )
+            return
+        # The pod is the entrypoint, or the leaf behind a scalar-validation
+        # wrapper; retries and caching sit on the entrypoint as `leaf` and
+        # `wrap` leave them, container settings on the pod.
+        container = pod['container']
+        settings = task.container_spec
+        if settings.image != container['image']:
+            digest = self.options.image_digests.get(settings.image)
+            container['image'] = (
+                local_image_reference(settings.image, digest)
+                if digest
+                else settings.image
+            )
+        if settings.resources:
+            container['resources'] = _resources(settings.resources)
+        env = container.setdefault('env', [])
+        # Before the bridge's own variables, where `leaf` puts user env.
+        position = next(
+            (i for i, e in enumerate(env) if e['name'].startswith('KFP_ARGO_')),
+            len(env),
+        )
+        for name, value in (settings.env or {}).items():
+            env.insert(position, {'name': name, 'value': self.value(value)})
+            position += 1
+        if task._task_spec.retry_policy:
+            entrypoint['retryStrategy'] = _retry_strategy(
+                task._task_spec.retry_policy
+            )
+        if task._task_spec.cache_key:
+            key = hashlib.sha256(
+                '\0'.join(
+                    [component_spec.name, task._task_spec.cache_key] + scope
+                ).encode()
+            ).hexdigest()
+            memoize = {
+                'maxAge': '',
+                'key': key,
+                'cache': {'configMap': {'name': self.options.cache_config_map}},
+            }
+            annotations['pipelines.kubeflow.org/cache-policy'] = _json(
+                {'component': component_spec.name, 'memoize': memoize}
+            )
+            if 'memoize' in entrypoint:
+                entrypoint['memoize'] = memoize
+        elif scope:
+            raise ValueError(
+                f'A custom cache key on {[t.name for t in self.nested_tasks if t._task_spec.cache_key]} '
+                f'cannot scope {component_spec.name!r}, a loaded component with a '
+                'compiled cache identity; set a cache key on the task itself.'
+            )
+        if any(outer.platform_config for outer in enclosing):
+            self.platform(task, pod)
 
     def graph(self, component_spec, graph):
         root = graph.pipeline.groups[0]
@@ -748,8 +857,13 @@ class _Compiler:
 
     def input_port(self, inputs, name, port, allow_nullable=True, staged=False):
         if port.is_artifact_list or staged:
+            # An optional list the caller omits (a saved component declares
+            # every port) is null: nothing is staged and the runtime passes
+            # None, unlike an empty collection.
+            absent = {'default': 'null'} if port.optional and not staged else {}
             inputs['parameters'].extend(
-                {'name': prefix + name} for prefix in ('kfp-uri-', 'kfp-meta-')
+                {'name': prefix + name, **absent}
+                for prefix in ('kfp-uri-', 'kfp-meta-')
             )
             return
         if structures.spec_type_is_parameter(port.type):
@@ -866,6 +980,7 @@ class _Compiler:
                 port.optional
                 and port.default is None
                 and name not in task.inputs
+                and not self.definition
                 and port.type not in ('PipelineTaskFinalStatus', 'TaskConfig')
             ):
                 continue
@@ -1245,30 +1360,7 @@ class _Compiler:
                 ]
             )
         if container.resources:
-            resources = dataclasses.asdict(container.resources)
-            rendered['resources'] = {}
-            for suffix, target in [
-                ('request', 'requests'),
-                ('limit', 'limits'),
-            ]:
-                values = {
-                    kind: resources[kind + '_' + suffix]
-                    for kind in ('cpu', 'memory')
-                    if resources[kind + '_' + suffix] is not None
-                }
-                if values:
-                    rendered['resources'][target] = values
-            if resources['accelerator_count'] or resources['accelerator_type']:
-                if (
-                    not resources['accelerator_type']
-                    or not resources['accelerator_count']
-                ):
-                    raise ValueError(
-                        'Set both accelerator type and count for native GPU resources.'
-                    )
-                rendered['resources'].setdefault('limits', {})[
-                    resources['accelerator_type']
-                ] = resources['accelerator_count']
+            rendered['resources'] = _resources(container.resources)
         template['container'] = rendered
         command_expressions = None
         if (
@@ -1485,7 +1577,7 @@ class _Compiler:
                 'workflows.argoproj.io/display-name'
             ] = task._task_spec.display_name
         # After the cache fingerprint, so recording types changes no identity.
-        _annotate_artifact_outputs(annotations, spec)
+        _annotate_artifact_types(annotations, spec)
         if validate_scalars:
             from kfp.compiler.argo_scalars import wrap
 
@@ -1791,8 +1883,35 @@ class _Compiler:
             )
 
 
+def compile_definition(component_spec):
+    """The WorkflowTemplate ``save_to_component_yaml`` writes for a container
+    component: its one template with every input declared, so the file loads
+    back as a component with the same interface."""
+    from kfp.compiler.compiler import Compiler
+
+    holder = type(
+        'Component',
+        (),
+        {
+            'component_spec': component_spec,
+            'name': component_spec.name,
+            'description': component_spec.description,
+        },
+    )()
+    return compile_argo(
+        holder, Compiler(), None, None, {}, 'WorkflowTemplate', None, True
+    )
+
+
 def compile_argo(
-    component, options, pipeline_name, display_name, parameters, kind, schedule
+    component,
+    options,
+    pipeline_name,
+    display_name,
+    parameters,
+    kind,
+    schedule,
+    definition=False,
 ):
     if kind not in {'WorkflowTemplate', 'Workflow', 'CronWorkflow'}:
         raise ValueError(
@@ -1807,11 +1926,14 @@ def compile_argo(
         options = copy.copy(options)
         options.artifact_repository = graph.pipeline_root
     builder = _Compiler(options, pipeline_name or component.name)
+    builder.definition = definition
     if isinstance(graph, structures.CapturedGraph) and graph.config:
         builder.artifact_previews = graph.config.artifact_previews
         builder.workspace = graph.config.workspace
     for name, port in (component.component_spec.inputs or {}).items():
-        if structures.spec_type_is_parameter(port.type):
+        # A definition keeps its artifact inputs for the pipeline that will
+        # bind them; a run has nothing to bind them to (A29).
+        if definition or structures.spec_type_is_parameter(port.type):
             continue
         if port.optional and port.default is None:
             builder.absent_root_artifacts.add(name)

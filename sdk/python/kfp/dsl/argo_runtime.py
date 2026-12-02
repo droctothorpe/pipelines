@@ -279,7 +279,11 @@ def execute(function: Callable, contract: dict, parameters: list[dict]) -> dict:
                         'Unsupported staged artifact-list manifest.'
                     )
             artifacts = []
-            entries = staged_lists['inputs'][name]
+            entries = staged_lists['inputs'].get(name)
+            if entries is None:
+                if port.get('optional'):
+                    continue
+                raise ValueError(f'Missing artifact list {name!r}.')
             if port.get('stagedArtifact') and len(entries) != 1:
                 raise ValueError(
                     'Artifact iteration requires exactly one staged input.'
@@ -450,6 +454,7 @@ def execute(function: Callable, contract: dict, parameters: list[dict]) -> dict:
     for name, port in contract.get('inputs', {}).items():
         if (
             port.get('artifactList')
+            and name in inputs['artifacts']
             and not inputs['artifacts'][name]['artifacts']
         ):
             executor.input_artifacts[name] = []

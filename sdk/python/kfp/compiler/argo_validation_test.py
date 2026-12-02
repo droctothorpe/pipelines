@@ -1861,17 +1861,15 @@ class TestLoadedWorkflowTemplates:
             manifest = compile_manifest(outer, tmp_path)
         assert 'retryStrategy' not in templates(manifest)['t1-root']
 
-    def test_settings_that_cannot_reach_compiled_pods_are_refused(
-        self, tmp_path
-    ):
-        loaded = self.load(tmp_path, make)
+    def test_pod_settings_cannot_reach_a_loaded_pipelines_tasks(self, tmp_path):
+        loaded = self.load(tmp_path, inner)
 
         @dsl.pipeline
         def with_kubernetes(n: int = 1):
             kubernetes.add_node_selector(loaded(n=n), 'pool', 'cpu')
 
         with pytest.raises(
-            ValueError, match="Kubernetes settings on \\['make'\\]"
+            ValueError, match=r"Kubernetes settings on \['inner'\]"
         ):
             compile_manifest(with_kubernetes, tmp_path)
 
@@ -1890,7 +1888,7 @@ class TestLoadedWorkflowTemplates:
         def with_nested_key(n: int = 1):
             middle(n=n).set_caching_options(True, cache_key='pinned')
 
-        with pytest.raises(ValueError, match="cache key on \\['middle'\\]"):
+        with pytest.raises(ValueError, match=r"cache key on \['middle'\]"):
             compile_manifest(with_nested_key, tmp_path)
 
     def test_workspace_pipeline_cannot_be_inlined(self, tmp_path):
@@ -1938,3 +1936,162 @@ class TestLoadedWorkflowTemplates:
             loaded.component_spec.outputs['data'].type
             == 'system.Artifact@0.0.1'
         )
+
+
+@dsl.component
+def consume_many(
+    data: Input[dsl.Dataset],
+    n: int,
+    extra: Optional[Input[dsl.Dataset]] = None,
+    many: Input[List[dsl.Dataset]] = None,
+    note: Optional[str] = None,
+) -> str:
+    return str(n)
+
+
+def saved(tmp_path, component):
+    """A component written by ``save_to_component_yaml`` and loaded back."""
+    path = tmp_path / f'{component.name}.yaml'
+    component.component_spec.save_to_component_yaml(str(path))
+    return components.load_component_from_file(str(path))
+
+
+class TestSavedComponents:
+    """``save_to_component_yaml`` writes a one-template WorkflowTemplate with
+    every input declared; loaded back, it is a single-step component that takes
+    the pod-level settings a fresh one would."""
+
+    def test_interface_round_trips(self, tmp_path):
+        loaded = saved(tmp_path, consume_many)
+        spec = consume_many.component_spec
+        assert loaded.component_spec.inputs == spec.inputs
+        assert loaded.component_spec.outputs == spec.outputs
+        assert loaded.component_spec.inputs['many'].is_artifact_list
+        assert loaded.component_spec.inputs['extra'].optional
+        with pytest.raises(ValueError, match='has no PipelineSpec'):
+            loaded.pipeline_spec
+
+    @staticmethod
+    def pipeline_around(consumer):
+        @dsl.pipeline(name='outer')
+        def outer(n: int = 3, note: Optional[str] = None):
+            first = make(n=n)
+            with dsl.ParallelFor([1, 2]) as item:
+                looped = make(n=item)
+            task = consumer(
+                data=first.outputs['data'],
+                n=n,
+                extra=first.outputs['data'],
+                many=dsl.Collected(looped.outputs['data']),
+                note=note,
+            )
+            (
+                task.set_cpu_limit('1')
+                .set_memory_request('100Mi')
+                .set_env_variable('FOO', 'bar')
+                .set_retry(2)
+                .set_display_name('Consumer')
+            )
+            kubernetes.add_node_selector(task, 'pool', 'cpu')
+
+        return outer
+
+    def test_saved_component_compiles_as_its_python_source(self, tmp_path):
+        """Artifact inputs (required, optional, list), a nullable parameter and
+        every pod-level setting land as they do for the Python component; only
+        cache fingerprints differ."""
+        native = compile_manifest(self.pipeline_around(consume_many), tmp_path)
+        loaded = compile_manifest(
+            self.pipeline_around(saved(tmp_path, consume_many)), tmp_path
+        )
+        assert without_identities(native) == without_identities(loaded)
+        leaf = next(
+            t
+            for t in loaded['spec']['templates']
+            if t['name'].endswith('consume-many')
+        )
+        assert leaf['container']['resources'] == {
+            'limits': {'cpu': '1'},
+            'requests': {'memory': '100Mi'},
+        }
+        assert {'name': 'FOO', 'value': 'bar'} in leaf['container']['env']
+        assert leaf['nodeSelector'] == {'pool': 'cpu'}
+        assert leaf['retryStrategy']['limit'] == '2'
+
+    def test_cache_settings_follow_the_using_pipeline(self, tmp_path):
+        loaded = saved(tmp_path, make)
+
+        @dsl.pipeline
+        def outer(n: int = 1):
+            loaded(n=n).set_caching_options(True, cache_key='pinned')
+            loaded(n=n)
+
+        path = tmp_path / 'pipeline.yaml'
+        compiler.Compiler(cache_config_map='other-cache').compile(
+            outer, str(path)
+        )
+        manifest = yaml.safe_load(path.read_text())
+        pinned, plain = (
+            t for t in manifest['spec']['templates'] if 'container' in t
+        )
+        assert pinned['memoize']['cache'] == {
+            'configMap': {'name': 'other-cache'}
+        }
+        assert plain['memoize']['cache'] == {
+            'configMap': {'name': 'other-cache'}
+        }
+        assert (
+            'other-cache'
+            in plain['metadata']['annotations'][
+                'pipelines.kubeflow.org/cache-policy'
+            ]
+        )
+        # A custom key replaces the compiled fingerprint, as on a fresh leaf.
+        assert 'sprig' not in pinned['memoize']['key']
+        assert 'sprig' in plain['memoize']['key']
+
+        @dsl.pipeline
+        def middle(n: int):
+            loaded(n=n)
+
+        @dsl.pipeline
+        def scoped(n: int = 1):
+            middle(n=n).set_caching_options(True, cache_key='pinned')
+
+        with pytest.raises(ValueError, match='cannot scope'):
+            compile_manifest(scoped, tmp_path)
+
+    def test_image_override_and_definition_declare_every_input(self, tmp_path):
+        loaded = saved(tmp_path, consume_many)
+        entrypoint = loaded.component_spec.implementation.native.entrypoint
+        assert [p['name'] for p in entrypoint['inputs']['parameters']] == [
+            'kfp-uri-data',
+            'kfp-meta-data',
+            'n',
+            'kfp-uri-extra',
+            'kfp-meta-extra',
+            'kfp-uri-many',
+            'kfp-meta-many',
+            'note',
+        ]
+
+        @dsl.pipeline
+        def outer(n: int = 1):
+            first = make(n=n)
+            loaded(data=first.outputs['data'], n=n).set_container_image(
+                'python:3.12'
+            )
+
+        manifest = compile_manifest(outer, tmp_path)
+        leaf = templates(manifest)['t2-consume-many']
+        assert leaf['container']['image'] == 'python:3.12'
+        # Optional inputs the caller omits keep their compiled defaults.
+        assert {'name': 'kfp-uri-extra', 'default': ''} in leaf['inputs'][
+            'parameters'
+        ]
+
+    def test_saving_a_pipeline_is_refused(self, tmp_path):
+        with pytest.raises(ValueError, match='Only container component'):
+            inner.component_spec.save_to_component_yaml(
+                str(tmp_path / 'inner.yaml')
+            )

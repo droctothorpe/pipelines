@@ -144,6 +144,14 @@ class PipelineTask:
         elif component_spec.implementation.importer is not None:
             self.importer_spec = component_spec.implementation.importer
             self.importer_spec.artifact_uri = args['uri']
+        elif component_spec.implementation.native is not None:
+            # A saved component is one container template; pod-level
+            # settings apply to it as to any single-step component.
+            pod = component_spec.implementation.native.container_template
+            if pod is not None:
+                self.container_spec = structures.ContainerSpecImplementation(
+                    image=pod['container']['image']
+                )
         else:
             self.pipeline_spec = self.component_spec.implementation.graph
 

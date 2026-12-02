@@ -12,13 +12,15 @@ execution, status, transfer, cache and archive; the Python bridge runs inside ea
 component container. The static UI/proxy has no application database or backend.
 
 The two protobuf bindings in `kfp.pipeline_spec` and `kfp.kubernetes` remain shared
-authoring/configuration schemas. `dsl/component_definition.py` serializes portable
-container definitions for the SDK loader/image builder; it does not register tasks,
-compile pipeline IR or contact a server. This is distinct from the removed REST
-API definitions and old pipeline IR builder. The same loader accepts a compiled
-WorkflowTemplate: `ComponentSpec.from_workflow_template` rebuilds the interface
-from the compiler's annotations, and the compiler's `inline` copies the templates
-into the manifest that uses them, renumbered like a nested pipeline's.
+authoring/configuration schemas. Component files are WorkflowTemplates:
+`save_to_component_yaml` compiles the container with every input declared
+(`compile_definition`), `ComponentSpec.from_workflow_template` rebuilds the
+interface from the compiler's annotations, and the compiler's `inline` copies the
+templates into the manifest that uses them, renumbered like a nested pipeline's,
+applying pod-level task settings to a saved component's one container.
+`dsl/component_definition.py` still serializes the PipelineSpec IR shape so IR
+files from other sources load; it does not register tasks, compile pipeline IR or
+contact a server.
 
 Artifacts are key-only; Argo's namespace repository chain places them, the
 submitter binds that bucket into the run, and the runtime checks the binding.

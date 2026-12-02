@@ -532,6 +532,7 @@ PARAMETER_TYPES_ANNOTATION = 'pipelines.kubeflow.org/parameter-types'
 OUTPUT_PARAMETER_TYPES_ANNOTATION = (
     'pipelines.kubeflow.org/output-parameter-types'
 )
+INPUT_ARTIFACT_TYPES_ANNOTATION = 'pipelines.kubeflow.org/input-artifact-types'
 OUTPUT_ARTIFACT_TYPES_ANNOTATION = (
     'pipelines.kubeflow.org/output-artifact-types'
 )
@@ -565,6 +566,21 @@ class NativeTemplate:
     @property
     def spec(self) -> Dict[str, Any]:
         return self.manifest['spec']
+
+    @property
+    def entrypoint(self) -> Dict[str, Any]:
+        return next(
+            template
+            for template in self.spec['templates']
+            if template['name'] == self.spec['entrypoint']
+        )
+
+    @property
+    def container_template(self) -> Optional[Dict[str, Any]]:
+        """The one pod of a saved component (its scalar-validation wrapper, if
+        any, is a DAG around it); None for a saved pipeline."""
+        containers = [t for t in self.spec['templates'] if 'container' in t]
+        return containers[0] if len(containers) == 1 else None
 
 
 @dataclasses.dataclass
@@ -877,31 +893,55 @@ class ComponentSpec:
         def typed(annotations, key):
             return json.loads(annotations.get(key) or '{}')
 
-        inputs = {}
-        kinds = typed(annotations, PARAMETER_TYPES_ANNOTATION)
-        for declaration in (spec.get('arguments') or {}).get(
-            'parameters'
-        ) or []:
-            name = declaration['name']
-            kind = kinds.get(name, 'String')
-            type_ = kind.removeprefix('Nullable')
-            if kind.startswith('Nullable'):
-                inputs[name] = InputSpec(
-                    type=type_, default=None, optional=True
-                )
-            elif 'value' in declaration:
-                value = declaration['value']
-                inputs[name] = InputSpec(
-                    type=type_,
-                    default=value if type_ == 'String' else json.loads(value),
-                    optional=True,
-                )
-            else:
-                inputs[name] = InputSpec(type=type_)
-
         entry_annotations = (entrypoint.get('metadata') or {}).get(
             'annotations'
         ) or {}
+        kinds = typed(annotations, PARAMETER_TYPES_ANNOTATION)
+        arguments = {
+            declaration['name']: declaration
+            for declaration in (spec.get('arguments') or {}).get('parameters')
+            or []
+        }
+        input_artifact_types = typed(
+            entry_annotations, INPUT_ARTIFACT_TYPES_ANNOTATION
+        )
+        declared_inputs = entrypoint.get('inputs') or {}
+        input_artifacts = {
+            artifact['name']
+            for artifact in declared_inputs.get('artifacts') or []
+        }
+        # Walk the entrypoint's parameters so ports keep their declared order:
+        # root parameters come with their arguments, artifacts travel as
+        # URI/metadata parameter pairs (plus the artifact itself unless a list).
+        inputs = {}
+        for parameter in declared_inputs.get('parameters') or []:
+            name = parameter['name']
+            if name.startswith(ARTIFACT_URI_PREFIX):
+                port = name[len(ARTIFACT_URI_PREFIX) :]
+                inputs[port] = InputSpec(
+                    type=input_artifact_types.get(port, UNTYPED_ARTIFACT),
+                    optional='default' in parameter,
+                    is_artifact_list=port not in input_artifacts,
+                )
+            elif name in arguments:
+                declaration = arguments[name]
+                kind = kinds.get(name, 'String')
+                type_ = kind.removeprefix('Nullable')
+                if kind.startswith('Nullable'):
+                    inputs[name] = InputSpec(
+                        type=type_, default=None, optional=True
+                    )
+                elif 'value' in declaration:
+                    value = declaration['value']
+                    inputs[name] = InputSpec(
+                        type=type_,
+                        default=value
+                        if type_ == 'String'
+                        else json.loads(value),
+                        optional=True,
+                    )
+                else:
+                    inputs[name] = InputSpec(type=type_)
         parameter_kinds = typed(
             entry_annotations, OUTPUT_PARAMETER_TYPES_ANNOTATION
         )
@@ -1027,17 +1067,27 @@ class ComponentSpec:
         return component_spec
 
     def save_to_component_yaml(self, output_file: str) -> None:
-        """Save a portable container definition, or the WorkflowTemplate a
-        component was loaded from, without compiling a pipeline."""
+        """Save the component as a WorkflowTemplate that loads back with the
+        same interface: the one a loaded component came from, or the one its
+        container compiles to with every input declared."""
         from pathlib import Path
+
+        from kfp.compiler.argo_compiler import compile_definition
+        from kfp.compiler.compiler import _ArgoDumper
 
         target = Path(output_file)
         target.parent.mkdir(parents=True, exist_ok=True)
         if self.implementation.native is not None:
             document = self.implementation.native.manifest
+        elif self.implementation.container is not None:
+            document = compile_definition(self)
         else:
-            document = json_format.MessageToDict(self.to_pipeline_spec())
-        target.write_text(yaml.safe_dump(document, sort_keys=False))
+            raise ValueError(
+                'Only container component definitions can be saved; use Compiler.compile for pipelines.'
+            )
+        target.write_text(
+            yaml.dump(document, Dumper=_ArgoDumper, sort_keys=False)
+        )
 
     def to_pipeline_spec(self) -> pipeline_spec_pb2.PipelineSpec:
         """Return the shared schema representation of a container
