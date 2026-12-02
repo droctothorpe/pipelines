@@ -56,6 +56,7 @@ const version = (
     types?: Record<string, string>;
     root?: string;
     serviceAccount?: string;
+    artifacts?: Array<{ name: string; type: string; optional?: boolean }>;
   } = {},
 ) => ({
   apiVersion: 'argoproj.io/v1alpha1',
@@ -70,12 +71,43 @@ const version = (
       [VERSION_NAME]: `${name} display`,
       ...(options.types ? { [TYPES]: JSON.stringify(options.types) } : {}),
       ...(options.root ? { [ARTIFACT_ROOT]: options.root } : {}),
+      ...(options.artifacts
+        ? {
+            'pipelines.kubeflow.org/input-artifact-types': JSON.stringify(
+              Object.fromEntries(options.artifacts.map((a) => [a.name, a.type])),
+            ),
+          }
+        : {}),
     },
   },
   spec: {
     ...(options.serviceAccount ? { serviceAccountName: options.serviceAccount } : {}),
     arguments: { parameters: options.parameters || [] },
+    ...(options.artifacts
+      ? {
+          entrypoint: 'root',
+          templates: [
+            {
+              name: 'root',
+              inputs: {
+                artifacts: options.artifacts.map((a) => ({
+                  name: a.name,
+                  ...(a.optional ? { optional: true } : {}),
+                })),
+              },
+            },
+          ],
+        }
+      : {}),
   },
+});
+const arty = version('arty-v1', 'pipe-4', '2026-11-12T10:00:00Z', {
+  parameters: [{ name: 'epochs', value: '3' }],
+  types: { epochs: 'Integer' },
+  artifacts: [
+    { name: 'model', type: 'system.Model@0.0.1' },
+    { name: 'extra', type: 'system.Artifact@0.0.1', optional: true },
+  ],
 });
 const trainer = version('trainer-v2', 'pipe-1', '2026-11-23T10:00:00Z', {
   parameters: [{ name: 'epochs', value: '3' }, { name: 'dataset' }],
@@ -173,11 +205,12 @@ function setup(
     experiments: query([training]),
     runs: query([]),
     schedules: query([]),
-    versions: query([trainer, trainerOld, plain, nullable]),
+    versions: query([trainer, trainerOld, plain, nullable, arty]),
     pipelines: query([
       configMap('pipe', 'pipe-1', 'Trainer'),
       configMap('plain', 'pipe-2', 'Plain'),
       configMap('nullable', 'pipe-3', 'Nullable'),
+      configMap('arty', 'pipe-4', 'Arty'),
     ]),
     ...Object.fromEntries(Object.entries(inventory).map(([key, data]) => [key, query(data)])),
   };
@@ -264,7 +297,7 @@ describe('new run form', () => {
     const rows = Array.from(dialog.querySelectorAll('[data-row-id]')).map((row) =>
       row.getAttribute('data-row-id')!,
     );
-    expect(rows).toHaveLength(3);
+    expect(rows).toHaveLength(4);
     expect(within(dialog).getByRole('button', { name: 'Use this pipeline' })).toBeDisabled();
     const chosen = rows.find((row) => row.startsWith('trainer-'))!;
     await pick(chosen);
@@ -359,6 +392,22 @@ describe('new run form', () => {
       undefined,
     );
     expect(vi.mocked(createResource)).not.toHaveBeenCalled();
+  });
+
+  it('asks for a URI per root artifact input and passes the bound ones on', async () => {
+    setup('/runs/new?pipelineVersionId=arty-v1&experimentId=exp-id');
+    expect(field('extra (artifact URI)').value).toBe('');
+    expect(start()).toBeDisabled();
+    fireEvent.change(field('model (artifact URI)'), {
+      target: { value: 's3://bucket/models/v1.bin' },
+    });
+    expect(start()).toBeEnabled();
+    await click(start());
+    await waitFor(() => expect(vi.mocked(submitRun)).toHaveBeenCalled());
+    expect(vi.mocked(submitRun).mock.calls[0][2]).toEqual({
+      epochs: '3',
+      model: 's3://bucket/models/v1.bin',
+    });
   });
 
   it('falls back to the existing Default experiment when none is chosen', async () => {

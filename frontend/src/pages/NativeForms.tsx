@@ -32,6 +32,7 @@ import { useNativeUi } from 'src/lib/NativeUiContext';
 import { useInventory } from 'src/lib/NativeQueries';
 import { ARTIFACT_ROOT, bindArtifactRoot } from 'src/lib/NativeArtifacts';
 import { bindPlugins } from 'src/lib/NativePlugins';
+import { bindRootArtifacts, rootArtifacts, runArguments } from 'src/lib/NativeRootArtifacts';
 import {
   createResource,
   submitRun,
@@ -272,6 +273,20 @@ export function NativeNewRun() {
         '',
     ]),
   );
+  // Root artifact inputs take a URI each (A29); a clone carried it as kfp-uri-<name>.
+  const artifacts = version ? rootArtifacts(version) : [];
+  const artifactValues = Object.fromEntries(
+    artifacts.map((artifact) => [
+      artifact.name,
+      parameters[artifact.name] ??
+        clonedParameters.find((value) => value.name === `kfp-uri-${artifact.name}`)?.value ??
+        '',
+    ]),
+  );
+  const submitted = {
+    ...values,
+    ...Object.fromEntries(Object.entries(artifactValues).filter(([, value]) => value.trim())),
+  };
   const clonedRoot =
     clone.data?.metadata.annotations?.['pipelines.kubeflow.org/pipeline-root'] ||
     cloneSchedule?.spec?.workflowMetadata?.annotations?.['pipelines.kubeflow.org/pipeline-root'];
@@ -284,7 +299,8 @@ export function NativeNewRun() {
     !version ||
     (rootEnabled && !selectedRoot) ||
     !name.trim() ||
-    specs.some((parameter) => parameter.value === undefined && !values[parameter.name]);
+    specs.some((parameter) => parameter.value === undefined && !values[parameter.name]) ||
+    artifacts.some((artifact) => !artifact.optional && !artifactValues[artifact.name].trim());
   const unique = new Map<string | undefined, (typeof versions)[number]>();
   for (const entry of newestFirst) {
     if (!unique.has(pipelineId(entry))) unique.set(pipelineId(entry), entry);
@@ -322,6 +338,12 @@ export function NativeNewRun() {
       const chosen = experiment || (await defaultExperiment());
       if (recurring) {
         const artifactRoot = await bindArtifactRoot(namespace, version, selectedRoot);
+        const bound = bindRootArtifacts(
+          version,
+          submitted,
+          artifactRoot.annotations['pipelines.kubeflow.org/pipeline-root'],
+          namespace,
+        );
         const plugins = await bindPlugins(namespace);
         const labels = {
           ...version.metadata.labels,
@@ -347,7 +369,7 @@ export function NativeNewRun() {
               annotations: {
                 ...artifactRoot.annotations,
                 ...plugins.annotations,
-                ...parameterAnnotations(version, values),
+                ...parameterAnnotations(version, submitted),
                 'pipelines.kubeflow.org/storage-state': 'AVAILABLE',
                 'pipelines.kubeflow.org/workflow-template': version.metadata.name,
               },
@@ -359,9 +381,7 @@ export function NativeNewRun() {
                 ? { synchronization: structuredClone(version.spec.synchronization) }
                 : {}),
               ...(serviceAccount ? { serviceAccountName: serviceAccount } : {}),
-              arguments: {
-                parameters: Object.entries(values).map(([name, value]) => ({ name, value })),
-              },
+              arguments: runArguments(bound),
             },
           },
         };
@@ -372,7 +392,7 @@ export function NativeNewRun() {
         const run = await submitRun(
           namespace,
           version,
-          values,
+          submitted,
           resourceId(chosen),
           name,
           runDescription,
@@ -534,11 +554,22 @@ export function NativeNewRun() {
           <div className={commonCss.header}>Run parameters</div>
           <div>
             {version
-              ? specs.length
+              ? specs.length || artifacts.length
                 ? 'Specify parameters required by the pipeline'
                 : 'This pipeline has no parameters'
               : 'Parameters will appear after you select a pipeline'}
           </div>
+          {artifacts.map((artifact) => (
+            <NativeParameterInput
+              key={`artifact-${artifact.name}`}
+              name={`${artifact.name} (artifact URI)`}
+              required={!artifact.optional}
+              value={artifactValues[artifact.name]}
+              onChange={(value) =>
+                setParameters((current) => ({ ...current, [artifact.name]: value }))
+              }
+            />
+          ))}
           {specs.map((parameter) => (
             <NativeParameterInput
               key={parameter.name}

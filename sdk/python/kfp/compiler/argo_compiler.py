@@ -199,6 +199,7 @@ class _Compiler:
         # Optional root artifact inputs defaulting to None: absent at run time,
         # as they were in stock, whose run API carried no artifact values.
         self.absent_root_artifacts = set()
+        self.optional_root_artifacts = set()
         # Compiling a component definition (save_to_component_yaml): every
         # input is declared, bound or not, so the manifest can be reused.
         self.definition = False
@@ -533,7 +534,7 @@ class _Compiler:
             if self.root_absent(name):
                 continue
             self.input_port(
-                inputs, name, port, staged=name in self.staged_graph_inputs
+                inputs, name, port, staged=name in self.staged_graph_inputs, pod=False
             )
         if any(inputs.values()):
             template['inputs'] = {
@@ -547,13 +548,8 @@ class _Compiler:
             for name, port in (task.component_spec.inputs or {}).items():
                 if name in task.inputs:
                     value = task.inputs[name]
-                    if self.absent_channel(value):
-                        if port.optional:
-                            continue
-                        raise ValueError(
-                            f'Pipeline input {value.name!r} has no artifact at run time, '
-                            f'but {task.name!r} requires one for {name!r}.'
-                        )
+                    if self.check_root_artifact(value, port, task, name):
+                        continue
                     if (
                         isinstance(value, for_loop.Collected)
                         and value.output.task_name in root_tasks
@@ -765,12 +761,34 @@ class _Compiler:
         return name in self.absent_root_artifacts and not self.nested_tasks
 
     def absent_channel(self, value):
-        """A reference to an optional root artifact input nothing supplies."""
+        """A reference to an optional root artifact list nothing supplies."""
         return (
             isinstance(value, pipeline_channel.PipelineArtifactChannel)
             and not value.task_name
             and self.root_absent(value.name)
         )
+
+    def unbound_channel(self, value):
+        """A reference to an optional root artifact a run may leave unbound."""
+        return (
+            isinstance(value, pipeline_channel.PipelineArtifactChannel)
+            and not value.task_name
+            and not self.nested_tasks
+            and value.name in self.optional_root_artifacts
+        )
+
+    def check_root_artifact(self, value, port, task, name):
+        """A required consumer cannot take a root artifact that may be absent;
+        returns True when the argument is to be skipped entirely."""
+        absent = self.absent_channel(value)
+        if not absent and not self.unbound_channel(value):
+            return False
+        if not port.optional:
+            raise ValueError(
+                f'Pipeline input {value.name!r} may have no artifact at run time, '
+                f'but {task.name!r} requires one for {name!r}.'
+            )
+        return absent
 
     def executor_input(self, spec, contract, replacements):
         """Stock's PIPELINE_TASK_EXECUTOR_INPUT_PLACEHOLDER (``{{$}}``) for raw
@@ -855,7 +873,11 @@ class _Compiler:
             + ')}}'
         )
 
-    def input_port(self, inputs, name, port, allow_nullable=True, staged=False):
+    def input_port(
+        self, inputs, name, port, allow_nullable=True, staged=False, pod=True
+    ):
+        """Declare one input on a template; ``pod`` is false for DAG templates,
+        whose artifact inputs Argo refuses with a path."""
         if port.is_artifact_list or staged:
             # An optional list the caller omits (a saved component declares
             # every port) is null: nothing is staged and the runtime passes
@@ -881,14 +903,15 @@ class _Compiler:
             # An optional artifact the caller omits (or an absent root artifact)
             # arrives as empty URI/metadata; the runtime passes None.
             absent = {'optional': True} if port.optional else {}
+            paths = (
+                ({'path': '/tmp/kfp/inputs/' + name}, {'path': '/tmp/kfp/inputs/' + name + '.json'})
+                if pod
+                else ({}, {})
+            )
             inputs['artifacts'].extend(
                 [
-                    {'name': name, 'path': '/tmp/kfp/inputs/' + name, **absent},
-                    {
-                        'name': name + '-metadata',
-                        'path': '/tmp/kfp/inputs/' + name + '.json',
-                        'optional': True,
-                    },
+                    {'name': name, **paths[0], **absent},
+                    {'name': name + '-metadata', **paths[1], 'optional': True},
                 ]
             )
             inputs['parameters'].extend(
@@ -1930,17 +1953,24 @@ def compile_argo(
     if isinstance(graph, structures.CapturedGraph) and graph.config:
         builder.artifact_previews = graph.config.artifact_previews
         builder.workspace = graph.config.workspace
+    root_artifact_types = {}
     for name, port in (component.component_spec.inputs or {}).items():
-        # A definition keeps its artifact inputs for the pipeline that will
-        # bind them; a run has nothing to bind them to (A29).
         if definition or structures.spec_type_is_parameter(port.type):
+            continue
+        if not port.is_artifact_list:
+            # Bound at submission (A29): the entrypoint declares the artifact
+            # and its URI/metadata parameters like any consumer would.
+            root_artifact_types[name] = port.type
+            if port.optional and port.default is None:
+                builder.optional_root_artifacts.add(name)
             continue
         if port.optional and port.default is None:
             builder.absent_root_artifacts.add(name)
             continue
         raise ValueError(
-            f'Root artifact input {name!r} has no run-time source (stock could not supply one either). '
-            'Make it Optional with a None default, or produce the artifact inside the pipeline with an importer or a task.'
+            f'Root artifact list input {name!r} has no run-time source: a run binds '
+            'single artifacts by URI, not lists. Make it Optional with a None '
+            'default, or produce the list inside the pipeline.'
         )
     entrypoint = builder.compile_component(component.component_spec)
     arguments = []
@@ -2028,6 +2058,15 @@ def compile_argo(
                     ).items()
                     if structures.spec_type_is_parameter(port.type)
                 }
+            ),
+            **(
+                {
+                    structures.INPUT_ARTIFACT_TYPES_ANNOTATION: _json(
+                        root_artifact_types
+                    )
+                }
+                if root_artifact_types
+                else {}
             ),
             **builder.root_annotations,
         },

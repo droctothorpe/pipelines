@@ -11,6 +11,8 @@ import kfp
 import pytest
 import requests
 from kfp import dsl, server_api
+from kfp.dsl import Artifact, Input
+from kfp.server_api import ApiException
 
 
 @dsl.component
@@ -1780,3 +1782,56 @@ def test_plugins_apply_to_recurring_runs(native_api, native_store, tmp_path):
         ]
     )
     assert payload['mlflow']['experiment_name'] == 'nightly'
+
+
+@dsl.component
+def describe_model(model: Input[Artifact]) -> str:
+    return model.uri
+
+
+@dsl.pipeline(name='root-artifact-program')
+def root_artifact_program(model: Input[Artifact]):
+    describe_model(model=model)
+
+
+def test_root_artifacts_bind_from_run_arguments(native_api, native_store):
+    """A29: a root artifact input takes a URI in the run arguments, bound as
+    an Argo input artifact against the run's repository plus the URI and
+    metadata parameters; the run reports the URI with its parameters."""
+    client, _, requests_seen = native_api
+    uri = 's3://argo-artifacts/data/model.bin'
+    result = client.create_run_from_pipeline_func(
+        root_artifact_program,
+        arguments={'model': uri},
+        run_name='bound',
+        namespace='team',
+    )
+    submitted = next(
+        options['json']['workflow']
+        for method, path, options in requests_seen
+        if method == 'POST' and path == '/argo/api/v1/workflows/team'
+    )
+    assert submitted['spec']['arguments']['artifacts'] == [
+        {'name': 'model', 's3': {'key': 'data/model.bin'}}
+    ]
+    parameters = {
+        p['name']: p['value'] for p in submitted['spec']['arguments']['parameters']
+    }
+    assert parameters['kfp-uri-model'] == uri
+    metadata = json.loads(parameters['kfp-meta-model'])
+    assert metadata['type'] == 'system.Artifact@0.0.1'
+    assert metadata['uri'] == uri
+    assert metadata['producer'] == {'run': '', 'task': '', 'namespace': 'team'}
+    run = client.get_run(result.run_id)
+    assert run.runtime_config.parameters == {'model': uri}
+    with pytest.raises(ApiException, match="Missing required artifact 'model'"):
+        client.create_run_from_pipeline_func(
+            root_artifact_program, arguments={}, run_name='unbound', namespace='team'
+        )
+    with pytest.raises(ApiException, match='outside the run'):
+        client.create_run_from_pipeline_func(
+            root_artifact_program,
+            arguments={'model': 's3://elsewhere/model.bin'},
+            run_name='foreign',
+            namespace='team',
+        )

@@ -354,7 +354,9 @@ class NativeBackend:
             parameter['name']: parameter
             for parameter in spec.get('arguments', {}).get('parameters', [])
         }
-        unknown = set(supplied) - definitions.keys()
+        from kfp.client._root_artifacts import declared
+
+        unknown = set(supplied) - definitions.keys() - declared(manifest, spec).keys()
         if unknown:
             raise models.ApiException(
                 status=400,
@@ -384,6 +386,14 @@ class NativeBackend:
         if run.service_account:
             spec['serviceAccountName'] = run.service_account
         return manifest, spec, parameters
+
+    def _bind_root_artifacts(self, manifest, spec, namespace, runtime_config, root):
+        """Root artifact inputs take their URIs from the run arguments (A29);
+        the bound URIs are reported with the run's parameters."""
+        from kfp.client._root_artifacts import bind_root_artifacts
+
+        supplied = (runtime_config.parameters or {}) if runtime_config else {}
+        return bind_root_artifacts(manifest, spec, supplied, root, namespace)
 
     def _bind_plugins(self, spec, namespace, plugins_input, display_name):
         """Stock enabled a configured plugin for every run unless the input
@@ -571,6 +581,11 @@ class NativeBackend:
             run, enable_caching, cache_key
         )
         root = self._bind_root(manifest, spec, namespace, run.runtime_config)
+        parameters.update(
+            self._bind_root_artifacts(
+                manifest, spec, namespace, run.runtime_config, root
+            )
+        )
         self._prepare_staging(spec, namespace)
         annotations = {
             'pipelines.kubeflow.org/storage-state': 'AVAILABLE',
@@ -1288,6 +1303,11 @@ class NativeBackend:
         namespace = experiment['metadata']['namespace']
         root = self._bind_root(
             manifest, workflow, namespace, recurring_run.runtime_config
+        )
+        parameters.update(
+            self._bind_root_artifacts(
+                manifest, workflow, namespace, recurring_run.runtime_config, root
+            )
         )
         self._prepare_staging(workflow, namespace)
         name = 'schedule-' + str(uuid4())

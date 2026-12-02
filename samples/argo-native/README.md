@@ -335,6 +335,20 @@ Direct `kubectl` remains useful for resources, but its raw Workflow status need 
 contain nodes. The deployment deliberately enables node-status offloading to test
 this boundary.
 
+### Root artifact inputs
+
+A pipeline whose signature takes an artifact (`def pipeline(model: Input[Model])`)
+is bound at submission, which stock could not do: pass the artifact's URI with
+the run arguments (`arguments={'model': 's3://bucket/models/v1.bin'}` in the
+client, the `model (artifact URI)` field in the UI run form, for runs and
+recurring runs). An object in the run's artifact repository binds as a key
+against that repository and an `http(s)` URL as an HTTP source; argoexec stages
+it into every consuming pod and the component reads it like any task-produced
+artifact. A URI in another bucket is refused; copy the object or use a URL. An
+optional root artifact may stay unbound and the component receives `None`; a
+required one left unbound is refused before anything is submitted. Root
+artifact lists cannot be bound.
+
 ## Runtime and cache contract
 
 `--argo_input` is static `kfp-argo/v1` port configuration. Argo supplies parameter

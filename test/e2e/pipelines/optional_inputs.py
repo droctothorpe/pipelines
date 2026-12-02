@@ -6,7 +6,7 @@ components."""
 from typing import Optional
 
 from kfp import dsl
-from kfp.dsl import Artifact, Input
+from kfp.dsl import Artifact, Dataset, Input, Output
 
 
 @dsl.component
@@ -59,3 +59,27 @@ def root_artifact_pipeline(model: Optional[Input[Artifact]] = None):
     """L02: an optional root artifact input is absent at run time, as in
     stock, whose run API carried no artifact values."""
     describe(model=model)
+
+
+@dsl.component
+def produce(data: Output[Dataset]):
+    with open(data.path, 'w') as handle:
+        handle.write('bound bytes')
+
+
+@dsl.pipeline(name='root-artifact-producer')
+def producer_pipeline():
+    produce()
+
+
+@dsl.component
+def inspect(model: Input[Dataset]) -> str:
+    with open(model.path) as handle:
+        return f'{model.uri}:{handle.read()}'
+
+
+@dsl.pipeline(name='root-artifact-bound')
+def bound_root_artifact_pipeline(model: Input[Dataset]):
+    """A29: a required root artifact input is bound by URI at submission;
+    argoexec stages the object into the consuming pod."""
+    inspect(model=model)

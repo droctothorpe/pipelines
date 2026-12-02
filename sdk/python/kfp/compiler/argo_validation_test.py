@@ -1580,12 +1580,53 @@ class TestYamlComments:
 
 
 class TestRootArtifactInputs:
-    """L02: optional root artifact inputs are absent at run time, as stock's
-    run API could not supply them; required ones are refused up front."""
+    """Root artifact inputs are bound at submission (A29): the entrypoint
+    declares them as Argo input artifacts with the usual URI and metadata
+    parameters, the workflow records their types, and consumers take them as
+    they take any task-produced artifact. An optional one left unbound is
+    absent at run time, as every root artifact was in stock (L02)."""
 
-    def test_optional_root_artifact_is_absent_for_optional_consumers(
-        self, tmp_path
-    ):
+    def test_required_root_artifact_is_an_entrypoint_input(self, tmp_path):
+        @dsl.component
+        def describe(model: Input[dsl.Model]) -> str:
+            return model.uri
+
+        @dsl.pipeline
+        def my_pipeline(model: Input[dsl.Model]):
+            describe(model=model)
+
+        manifest = compile_manifest(my_pipeline, tmp_path)
+        root = root_template(manifest)
+        # No path: Argo refuses one on a DAG template's artifact inputs.
+        assert {a['name']: a for a in root['inputs']['artifacts']} == {
+            'model': {'name': 'model'},
+            'model-metadata': {'name': 'model-metadata', 'optional': True},
+        }
+        parameters = {p['name']: p for p in root['inputs']['parameters']}
+        assert parameters['kfp-uri-model'] == {'name': 'kfp-uri-model'}
+        assert parameters['kfp-meta-model'] == {'name': 'kfp-meta-model'}
+        # The submitter binds them; the compiled arguments stay parameters only.
+        assert 'artifacts' not in manifest['spec']['arguments']
+        assert all(
+            not p['name'].startswith(('kfp-uri-', 'kfp-meta-'))
+            for p in manifest['spec']['arguments']['parameters']
+        )
+        assert json.loads(
+            manifest['metadata']['annotations'][
+                'pipelines.kubeflow.org/input-artifact-types'
+            ]
+        ) == {'model': 'system.Model@0.0.1'}
+        describe = dag_tasks(root)['describe']
+        assert {a['name']: a['from'] for a in describe['arguments']['artifacts']} == {
+            'model': '{{inputs.artifacts.model}}',
+            'model-metadata': '{{inputs.artifacts.model-metadata}}',
+        }
+        assert {p['name']: p['value'] for p in describe['arguments']['parameters']} == {
+            'kfp-uri-model': '{{inputs.parameters.kfp-uri-model}}',
+            'kfp-meta-model': '{{inputs.parameters.kfp-meta-model}}',
+        }
+
+    def test_optional_root_artifact_may_stay_unbound(self, tmp_path):
         @dsl.component
         def describe(model: Optional[Input[Artifact]] = None) -> str:
             return 'absent' if model is None else model.uri
@@ -1596,11 +1637,11 @@ class TestRootArtifactInputs:
 
         manifest = compile_manifest(my_pipeline, tmp_path)
         root = root_template(manifest)
-        assert 'artifacts' not in root.get('inputs', {})
-        assert 'artifacts' not in manifest['spec']['arguments']
-        assert 'arguments' not in dag_tasks(root)['describe'] or not dag_tasks(
-            root
-        )['describe']['arguments'].get('artifacts')
+        artifacts = {a['name']: a for a in root['inputs']['artifacts']}
+        assert artifacts['model']['optional'] is True
+        parameters = {p['name']: p for p in root['inputs']['parameters']}
+        assert parameters['kfp-uri-model']['default'] == ''
+        assert parameters['kfp-meta-model']['default'] == ''
         # The consumer tolerates the omission: empty URI/metadata defaults and
         # an optional artifact input, which the runtime turns into None.
         describe = templates(manifest)[dag_tasks(root)['describe']['template']]
@@ -1609,18 +1650,6 @@ class TestRootArtifactInputs:
         assert parameters['kfp-meta-model']['default'] == ''
         artifacts = {a['name']: a for a in describe['inputs']['artifacts']}
         assert artifacts['model']['optional'] is True
-
-    def test_required_root_artifact_is_refused(self, tmp_path):
-        @dsl.component
-        def describe(model: Input[Artifact]) -> str:
-            return model.uri
-
-        @dsl.pipeline
-        def my_pipeline(model: Input[Artifact]):
-            describe(model=model)
-
-        with pytest.raises(ValueError, match='Root artifact input'):
-            compile_manifest(my_pipeline, tmp_path)
 
     def test_optional_root_artifact_cannot_feed_a_required_consumer(
         self, tmp_path
@@ -1633,7 +1662,19 @@ class TestRootArtifactInputs:
         def my_pipeline(model: Optional[Input[Artifact]] = None):
             describe(model=model)
 
-        with pytest.raises(ValueError, match='has no artifact at run time'):
+        with pytest.raises(ValueError, match='may have no artifact at run time'):
+            compile_manifest(my_pipeline, tmp_path)
+
+    def test_root_artifact_list_has_no_source(self, tmp_path):
+        @dsl.component
+        def count(models: Input[List[Artifact]]) -> int:
+            return len(models)
+
+        @dsl.pipeline
+        def my_pipeline(models: Input[List[Artifact]]):
+            count(models=models)
+
+        with pytest.raises(ValueError, match='Root artifact list input'):
             compile_manifest(my_pipeline, tmp_path)
 
 
@@ -1753,9 +1794,12 @@ class TestLoadedWorkflowTemplates:
             'cfg': ('Dict', True, {'a': 1}),
             's': ('String', True, 'x y'),
         }
-        # An optional root artifact is absent at run time (L02), so the
-        # compiled interface has no artifact inputs.
-        assert list(self.load(tmp_path, seeded).component_spec.inputs) == ['n']
+        # An optional root artifact stays in the interface: the using pipeline
+        # may bind it, or leave it absent as stock always did (L02, A29).
+        seeded_inputs = self.load(tmp_path, seeded).component_spec.inputs
+        assert list(seeded_inputs) == ['n', 'seed']
+        assert seeded_inputs['seed'].type == 'system.Dataset@0.0.1'
+        assert seeded_inputs['seed'].optional is True
         assert {
             name: (port.type, port.is_artifact_list)
             for name, port in spec.outputs.items()

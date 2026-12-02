@@ -250,7 +250,9 @@ def io(node, template, direction, workflow_name=None, pod_times=None):
                         producer=models.V2IOProducer(
                             task_name=next(iter(producers))
                         )
-                        if direction != 'outputs' and len(producers) == 1
+                        if direction != 'outputs'
+                        and len(producers) == 1
+                        and next(iter(producers))
                         else None,
                     )
                 )

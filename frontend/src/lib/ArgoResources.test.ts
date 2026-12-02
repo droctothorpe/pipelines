@@ -96,6 +96,44 @@ it('submits native workflows with version and experiment labels', async () => {
   expect(plain.metadata.annotations['pipelines.kubeflow.org/pipeline-root']).toBeUndefined();
 });
 
+it('binds root artifact inputs from the arguments and records their URIs with the parameters', async () => {
+  mock();
+  const taking = structuredClone(version);
+  taking.metadata.annotations = {
+    'pipelines.kubeflow.org/artifact-root-binding': 'v1',
+    'pipelines.kubeflow.org/input-artifact-types': JSON.stringify({ model: 'system.Model@0.0.1' }),
+  };
+  taking.spec = {
+    ...taking.spec,
+    entrypoint: 'root',
+    templates: [{ name: 'root', inputs: { artifacts: [{ name: 'model' }] } }],
+  };
+  await submitRun(
+    'team',
+    taking,
+    { factor: '1.2', model: 's3://argo-artifacts/models/v1.bin' },
+    'experiment-a',
+  );
+  const body = JSON.parse(submission()[1]?.body as string).workflow;
+  expect(body.spec.arguments.artifacts).toEqual([{ name: 'model', s3: { key: 'models/v1.bin' } }]);
+  const parameters = Object.fromEntries(
+    body.spec.arguments.parameters.map((p: { name: string; value: string }) => [p.name, p.value]),
+  );
+  expect(parameters.factor).toBe('1.2');
+  expect(parameters['kfp-uri-model']).toBe('s3://argo-artifacts/models/v1.bin');
+  expect(JSON.parse(parameters['kfp-meta-model']).type).toBe('system.Model@0.0.1');
+  expect(parameters.model).toBeUndefined();
+  expect(JSON.parse(body.metadata.annotations['pipelines.kubeflow.org/parameters'])).toEqual({
+    factor: '1.2',
+    model: 's3://argo-artifacts/models/v1.bin',
+  });
+  vi.mocked(fetch).mockClear();
+  await expect(submitRun('team', taking, { factor: '1' }, 'experiment-a')).rejects.toThrow(
+    'Missing required artifact "model"',
+  );
+  expect(vi.mocked(fetch).mock.calls.find(([, init]) => init?.method === 'POST')).toBeUndefined();
+});
+
 it('refuses a root no namespace repository serves, before submitting anything', async () => {
   mock();
   await expect(

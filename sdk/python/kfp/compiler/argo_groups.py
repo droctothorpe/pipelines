@@ -430,13 +430,8 @@ class _Scope:
                     )
                 raise ValueError(f'Missing input {name!r} on {task.name!r}.')
             value = task.inputs[name]
-            if self.compiler.absent_channel(value):
-                if port.optional:
-                    continue
-                raise ValueError(
-                    f'Pipeline input {value.name!r} has no artifact at run time, '
-                    f'but {task.name!r} requires one for {name!r}.'
-                )
+            if self.compiler.check_root_artifact(value, port, task, name):
+                continue
             if isinstance(value, for_loop.Collected):
                 # Stock: Collected fans in a loop's outputs; the producer must
                 # sit in a dsl.ParallelFor the consumer is outside of.
@@ -1152,7 +1147,7 @@ def compile_graph(compiler, component_spec, graph):
         if compiler.root_absent(name):
             continue
         compiler.input_port(
-            ports, name, port, staged=name in compiler.staged_graph_inputs
+            ports, name, port, staged=name in compiler.staged_graph_inputs, pod=False
         )
     scope.template['inputs'] = {
         key: value for key, value in ports.items() if value

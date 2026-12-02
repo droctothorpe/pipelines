@@ -24,6 +24,9 @@ contact a server.
 
 Artifacts are key-only; Argo's namespace repository chain places them, the
 submitter binds that bucket into the run, and the runtime checks the binding.
+Root artifact inputs are bound by the submitter too (client `_root_artifacts.py`,
+UI `NativeRootArtifacts.ts`): a run argument's URI becomes an Argo input artifact
+plus the `kfp-uri-`/`kfp-meta-` parameters consumers already read.
 
 Run plugins follow the same shape and mirror stock's in-process handler
 registry: the submitter (client `_plugins.py` or UI `NativePlugins.ts`) binds
