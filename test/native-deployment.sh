@@ -14,14 +14,22 @@ if [[ -n "${KFP_TEST_K8S_VERSION:-}" ]]; then
   node_image=(--image "kindest/node:$KFP_TEST_K8S_VERSION")
 fi
 kind create cluster --name "$cluster" --kubeconfig "$kubeconfig" --wait 120s "${node_image[@]}"
+context="kind-$cluster"
 forward_pid=''
 cleanup() {
+  local status=$?
   if [[ -n "$forward_pid" ]]; then kill "$forward_pid" 2>/dev/null || true; fi
+  if [[ $status -ne 0 ]]; then
+    # The cluster is gone once this returns, so the diagnostics live here.
+    echo "::group::Cluster diagnostics"
+    kubectl --context "$context" -n "$namespace" get pods,workflows,events || true
+    kubectl --context "$context" -n "$namespace" logs deployment/workflow-controller --tail=100 || true
+    echo "::endgroup::"
+  fi
   kind delete cluster --name "$cluster"
   rm -f "$kubeconfig"
 }
 trap cleanup EXIT
-context="kind-$cluster"
 port=${KFP_TEST_PORT:-$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')}
 uv build --package kfp --wheel
 npm --prefix frontend run build
@@ -36,7 +44,14 @@ uv run python samples/argo-native/deploy.py --namespace "$namespace" --ui-image 
 # apply cannot create both, so the first pass installs the CRDs and the second
 # pass, once they are established, the template.
 kubectl --context "$context" -n "$namespace" apply --server-side -f /tmp/native-install.yaml || true
-kubectl --context "$context" wait --for condition=established --timeout=120s crd/workflowtemplates.argoproj.io
+# A just-created CRD has no status yet and `kubectl wait` errors on it rather
+# than waiting, so poll until the condition can be read.
+for _ in $(seq 1 60); do
+  if kubectl --context "$context" wait --for condition=established --timeout=5s crd/workflowtemplates.argoproj.io 2>/dev/null; then
+    break
+  fi
+  sleep 2
+done
 kubectl --context "$context" -n "$namespace" apply --server-side -f /tmp/native-install.yaml
 for deployment in postgres minio workflow-controller argo-server kfp-argo-ui; do
   kubectl --context "$context" -n "$namespace" rollout status "deployment/$deployment" --timeout=180s
