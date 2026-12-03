@@ -2,8 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """The aggregated API behaves like a Kubernetes API server for its three
 resources: discovery, CRUD with optimistic concurrency, selectors, paging,
-patches and Status errors, over SQL."""
+patches and Status errors, over SQL; run storage state reaches Argo's archive
+rows; and the admission webhook binds run plugins into every Workflow."""
 
+import base64
 import json
 import sys
 import urllib.error
@@ -688,3 +690,483 @@ def test_discovery_lists_the_storage_state_resource(archive):
         r for r in resources['resources'] if r['name'] == 'runstoragestates'
     )
     assert entry['verbs'] == ['create'] and entry['kind'] == 'RunStorageState'
+
+
+# -- run plugins: binding on admission
+
+from apiserver import plugins  # noqa: E402
+
+MLFLOW = {'endpoint': 'http://mlflow', 'settings': {'authType': 'none'}}
+
+
+def launcher(**configured):
+    return {
+        'metadata': {'name': 'kfp-launcher'},
+        'data': {
+            f'plugins.{name}': json.dumps(value)
+            for name, value in configured.items()
+        },
+    }
+
+
+class FakeKubernetes:
+    def __init__(self, config_maps=None):
+        self.config_maps = dict(config_maps or {})
+
+    def get_config_map(self, namespace, name):
+        return self.config_maps.get((namespace, name))
+
+
+class Echo(plugins.Submitter):
+    name = 'echo'
+    input_keys = ('channel',)
+
+    def __init__(self, shared='echo'):
+        self.shared = shared
+
+    def bind(self, config, requested, namespace):
+        return {
+            'endpoint': config['endpoint'],
+            'channel': requested.get('channel', namespace),
+            'env': [
+                {'name': 'ECHO_TOKEN', 'value': 't'},
+                {'name': 'SHARED', 'value': self.shared},
+            ],
+        }
+
+
+@pytest.fixture
+def echo(monkeypatch):
+    monkeypatch.setitem(plugins.SUBMITTERS, 'echo', Echo())
+
+
+def compiled_workflow(**overrides):
+    workflow = {
+        'apiVersion': 'argoproj.io/v1alpha1',
+        'kind': 'Workflow',
+        'metadata': {
+            'generateName': 'demo-',
+            'namespace': 'team',
+            'annotations': {'pipelines.kubeflow.org/display-name': 'demo'},
+        },
+        'spec': {
+            'entrypoint': 'root',
+            'podSpecPatch': '{{=toJson(... "KFP_PLUGINS" ...)}}',
+            'templates': [{'name': 'root', 'container': {'image': 'x'}}],
+        },
+    }
+    for key, value in overrides.items():
+        section, _, field = key.partition('__')
+        workflow[section][field] = value
+    return workflow
+
+
+def review(workflow, namespace='team'):
+    return {
+        'apiVersion': 'admission.k8s.io/v1',
+        'kind': 'AdmissionReview',
+        'request': {
+            'uid': 'review-1',
+            'operation': 'CREATE',
+            'namespace': namespace,
+            'object': workflow,
+        },
+    }
+
+
+def admitted(webhook, workflow, namespace='team'):
+    """The response and the workflow as the kube-apiserver would store it."""
+    response = webhook.admit(review(workflow, namespace))['response']
+    assert response['uid'] == 'review-1'
+    stored = workflow
+    if response.get('patch'):
+        assert response['patchType'] == 'JSONPatch'
+        operations = json.loads(base64.b64decode(response['patch']))
+        stored = store.json_patch(workflow, operations)
+    return response, stored
+
+
+def test_webhook_binds_configured_plugins_into_every_created_workflow():
+    """Stock's API server bound a namespace's plugins into every run it
+    created; the webhook does it for every Workflow, whoever submits it:
+
+    the annotation the pod patch reads, the two hooks and their
+    templates.
+    """
+    webhook = plugins.Webhook(
+        FakeKubernetes({('team', 'kfp-launcher'): launcher(mlflow=MLFLOW)})
+    )
+    workflow = compiled_workflow()
+    response, stored = admitted(webhook, workflow)
+    assert response['allowed'] is True
+    assert 'warnings' not in response
+    bound = json.loads(
+        stored['metadata']['annotations']['pipelines.kubeflow.org/plugins']
+    )
+    assert bound == {
+        'mlflow': {
+            'endpoint': 'http://mlflow',
+            'settings': {'authType': 'none', 'workspacesEnabled': False},
+            'env': [],
+        }
+    }
+    assert stored['spec']['hooks'] == {
+        'kfp-plugins-start': {
+            'expression': 'workflow.status == "Running"',
+            'template': 'kfp-plugins-start',
+        },
+        'exit': {'template': 'kfp-plugins-exit'},
+    }
+    assert [t['name'] for t in stored['spec']['templates']] == [
+        'root',
+        'kfp-plugins-start',
+        'kfp-plugins-exit',
+    ]
+    # The submitted object is not touched; only the patch describes the change.
+    assert 'hooks' not in workflow['spec']
+    assert len(workflow['spec']['templates']) == 1
+    # Another namespace with no configuration: admitted unchanged.
+    plain, same = admitted(webhook, compiled_workflow(), namespace='other')
+    assert plain == {'uid': 'review-1', 'allowed': True}
+    assert same == compiled_workflow()
+
+
+def test_webhook_hook_templates_run_the_plugin_runtime():
+    start, exit_ = plugins.hook_templates()
+    for hook in (start, exit_):
+        assert hook['metadata']['annotations'] == {
+            'pipelines.kubeflow.org/plugin-step': 'true'
+        }
+        assert hook['inputs']['parameters'] == [
+            {'name': 'kfp-workspace-strings', 'default': '[]'}
+        ]
+        assert hook['container']['image'] == 'python:3.11'
+        assert hook['container']['command'][:2] == ['python', '-c']
+        assert '<kfp-plugins>' in hook['container']['command'][2]
+        assert [e['name'] for e in hook['container']['env']] == [
+            'KFP_ARGO_RUN_UID',
+            'KFP_ARGO_WORKFLOW_NAME',
+            'KFP_ARGO_NAMESPACE',
+            'KFP_RUN_DISPLAY_NAME',
+            'KFP_PIPELINE_ID',
+            'KFP_PIPELINE_VERSION_ID',
+        ]
+    assert start['container']['command'][3:] == ['start']
+    assert start['outputs']['parameters'] == [
+        {
+            'name': 'plugins-output',
+            'valueFrom': {'path': '/tmp/kfp_plugins/plugins-output'},
+        }
+    ]
+    assert exit_['container']['command'][3:] == ['exit', '{{workflow.status}}']
+    # The embedded module is the SDK's runtime, byte for byte.
+    import zlib
+
+    command = start['container']['command'][2]
+    encoded = command[command.index("b64decode('") + 11 : command.index("'))")]
+    source = zlib.decompress(base64.b64decode(encoded))
+    assert source == plugins.runtime_source()
+    assert b'HANDLERS' in source
+
+
+def test_webhook_honours_plugins_input_and_owns_the_bound_annotation():
+    webhook = plugins.Webhook(
+        FakeKubernetes({('team', 'kfp-launcher'): launcher(mlflow=MLFLOW)})
+    )
+    named = compiled_workflow(
+        metadata__annotations={
+            'pipelines.kubeflow.org/plugins-input': json.dumps(
+                {'mlflow': {'experiment_name': 'models'}}
+            ),
+            # A submitter cannot assert the bound configuration.
+            'pipelines.kubeflow.org/plugins': json.dumps(
+                {'mlflow': {'endpoint': 'http://evil'}}
+            ),
+        }
+    )
+    _, stored = admitted(webhook, named)
+    bound = json.loads(
+        stored['metadata']['annotations']['pipelines.kubeflow.org/plugins']
+    )
+    assert bound['mlflow']['endpoint'] == 'http://mlflow'
+    assert bound['mlflow']['experiment_name'] == 'models'
+    # Opted out: no annotation, no hooks, no templates; the forged one is gone.
+    opted_out = compiled_workflow(
+        metadata__annotations={
+            'pipelines.kubeflow.org/plugins-input': json.dumps(
+                {'mlflow': {'disabled': True}}
+            ),
+            'pipelines.kubeflow.org/plugins': '{"mlflow": {}}',
+        }
+    )
+    response, stored = admitted(webhook, opted_out)
+    assert response['allowed'] is True
+    assert (
+        'pipelines.kubeflow.org/plugins'
+        not in stored['metadata']['annotations']
+    )
+    assert 'hooks' not in stored['spec']
+    assert [t['name'] for t in stored['spec']['templates']] == ['root']
+
+
+@pytest.mark.parametrize(
+    'plugins_input, configured, message',
+    [
+        ({'mlflow': {'experiment': 'e'}}, True, 'Unsupported plugins_input'),
+        ({'mlflow': 3}, True, 'plugins_input.mlflow must be an object'),
+        ({'mystery': {}}, True, "no handler for plugin 'mystery'"),
+        ({'mlflow': {'experiment_name': 'e'}}, False, 'is not configured'),
+        ('not json', True, 'is not JSON'),
+    ],
+)
+def test_webhook_denies_invalid_input_as_stock_failed_run_creation(
+    plugins_input, configured, message
+):
+    maps = {('team', 'kfp-launcher'): launcher(mlflow=MLFLOW)}
+    webhook = plugins.Webhook(FakeKubernetes(maps if configured else {}))
+    text = (
+        plugins_input
+        if isinstance(plugins_input, str)
+        else json.dumps(plugins_input)
+    )
+    response = webhook.admit(
+        review(
+            compiled_workflow(
+                metadata__annotations={
+                    'pipelines.kubeflow.org/plugins-input': text
+                }
+            )
+        )
+    )['response']
+    assert response['allowed'] is False
+    assert response['status']['code'] == 400
+    assert message in response['status']['message']
+
+
+def test_webhook_refuses_what_it_cannot_bind_and_warns_on_old_packages():
+    webhook = plugins.Webhook(
+        FakeKubernetes({('team', 'kfp-launcher'): launcher(mlflow=MLFLOW)})
+    )
+    # A configured plugin with no handler in the deployment.
+    broken = plugins.Webhook(
+        FakeKubernetes(
+            {('team', 'kfp-launcher'): launcher(mlflow=MLFLOW, mystery={})}
+        )
+    )
+    denied = broken.admit(review(compiled_workflow()))['response']
+    assert denied['allowed'] is False
+    assert "no handler for plugin 'mystery'" in denied['status']['message']
+    # Reserved template names.
+    clashing = compiled_workflow(
+        spec__templates=[{'name': 'kfp-plugins-exit', 'container': {}}]
+    )
+    denied = webhook.admit(review(clashing))['response']
+    assert denied['allowed'] is False
+    assert 'reserved' in denied['status']['message']
+    # A spec by reference cannot carry inline hook templates.
+    referenced = compiled_workflow()
+    del referenced['spec']['templates']
+    referenced['spec']['workflowTemplateRef'] = {'name': 'elsewhere'}
+    denied = webhook.admit(review(referenced))['response']
+    assert denied['allowed'] is False
+    assert 'workflowTemplateRef' in denied['status']['message']
+    # Compiled before the pod patch existed: tracked run, untracked tasks.
+    old = compiled_workflow(spec__podSpecPatch='')
+    response, stored = admitted(webhook, old)
+    assert response['allowed'] is True
+    assert response['warnings'] == [
+        'this pipeline was compiled without plugin support; its tasks will '
+        'not be tracked by run plugins until it is recompiled'
+    ]
+    assert 'hooks' in stored['spec']
+    # Not a Workflow, or not an AdmissionReview.
+    other = webhook.admit(
+        review({'kind': 'CronWorkflow', 'metadata': {}, 'spec': {}})
+    )['response']
+    assert other == {'uid': 'review-1', 'allowed': True}
+    bad = webhook.admit({'kind': 'Status', 'request': {'uid': 'x'}})['response']
+    assert bad['allowed'] is False and bad['status']['code'] == 400
+
+
+def test_webhook_route_is_served_without_the_front_proxy_certificate():
+    """The kube-apiserver calls admission webhooks with the TLS server
+    certificate only; every other route still needs the aggregator's."""
+    object_store = store.Store('sqlite://:memory:')
+    webhook = plugins.Webhook(
+        FakeKubernetes({('team', 'kfp-launcher'): launcher(mlflow=MLFLOW)})
+    )
+    running = server.serve_in_thread(object_store, webhook=webhook)
+    running.verify_client = True
+    running.allowed_names = ('front-proxy-client',)
+    base = f'http://127.0.0.1:{running.server_address[1]}'
+
+    class Connection:
+        def getpeercert(self):
+            return None
+
+    try:
+        # Plain HTTP has no peer certificate: the aggregated routes refuse.
+        request = urllib.request.Request(base + API + '/experiments')
+        with pytest.raises(urllib.error.HTTPError) as refused:
+            urllib.request.urlopen(request)
+        assert refused.value.code == 401
+        request = urllib.request.Request(
+            base + '/webhooks/workflows',
+            data=json.dumps(review(compiled_workflow())).encode(),
+            method='POST',
+            headers={'Content-Type': 'application/json'},
+        )
+        with urllib.request.urlopen(request) as reply:
+            body = json.load(reply)
+        assert body['kind'] == 'AdmissionReview'
+        assert body['response']['allowed'] is True
+        assert body['response']['patchType'] == 'JSONPatch'
+        request = urllib.request.Request(base + '/webhooks/workflows')
+        with pytest.raises(urllib.error.HTTPError) as refused:
+            urllib.request.urlopen(request)
+        assert refused.value.code == 405
+    finally:
+        running.shutdown()
+        running.server_close()
+    # Without a webhook configured the route says so.
+    bare = server.serve_in_thread(object_store)
+    try:
+        request = urllib.request.Request(
+            f'http://127.0.0.1:{bare.server_address[1]}/webhooks/workflows',
+            data=b'{}',
+            method='POST',
+            headers={'Content-Type': 'application/json'},
+        )
+        with pytest.raises(urllib.error.HTTPError) as refused:
+            urllib.request.urlopen(request)
+        assert refused.value.code == 501
+    finally:
+        bare.shutdown()
+        bare.server_close()
+
+
+def test_binding_follows_stock_registry_order_and_per_plugin_disable(echo):
+    data = launcher(mlflow=MLFLOW, echo={'endpoint': 'http://echo'})['data']
+    bound = plugins.bind_plugins(data, {'echo': {'channel': 'ops'}}, 'team')
+    assert list(bound) == ['echo', 'mlflow']
+    assert bound['echo'] == {
+        'endpoint': 'http://echo',
+        'channel': 'ops',
+        'env': [
+            {'name': 'ECHO_TOKEN', 'value': 't'},
+            {'name': 'SHARED', 'value': 'echo'},
+        ],
+    }
+    assert bound['mlflow']['endpoint'] == 'http://mlflow'
+    assert list(
+        plugins.bind_plugins(data, {'mlflow': {'disabled': True}}, 'team')
+    ) == ['echo']
+    assert (
+        plugins.bind_plugins(
+            data,
+            {'mlflow': {'disabled': True}, 'echo': {'disabled': True}},
+            'team',
+        )
+        == {}
+    )
+    assert plugins.bind_plugins(None, None, 'team') == {}
+    with pytest.raises(store.ApiError, match="plugin 'echo' is not configured"):
+        plugins.bind_plugins(
+            launcher(mlflow=MLFLOW)['data'], {'echo': {'channel': 'x'}}, 'team'
+        )
+
+
+def test_binding_drops_a_later_plugin_duplicate_env_var(monkeypatch, caplog):
+    """Stock's dispatcher dropped a later handler's duplicate env var with an
+    error log; the webhook logs and drops it the same way."""
+    alpha, beta = Echo('alpha'), Echo('beta')
+    alpha.name, beta.name = 'alpha', 'beta'
+    monkeypatch.setitem(plugins.SUBMITTERS, 'alpha', alpha)
+    monkeypatch.setitem(plugins.SUBMITTERS, 'beta', beta)
+    with caplog.at_level('WARNING', logger='kfp-apiserver.plugins'):
+        bound = plugins.bind_plugins(
+            launcher(beta={'endpoint': 'b'}, alpha={'endpoint': 'a'})['data'],
+            None,
+            'team',
+        )
+    assert [e['name'] for e in bound['alpha']['env']] == [
+        'ECHO_TOKEN',
+        'SHARED',
+    ]
+    assert bound['beta']['env'] == []
+    assert "'SHARED' from plugin 'beta' is already set by plugin 'alpha'" in (
+        caplog.text
+    )
+
+
+def test_mlflow_binding_defaults_and_credentials_match_stock():
+    # Stock's default auth is kubernetes with workspaces mapped to the namespace.
+    bound = plugins.bind_plugins(
+        launcher(mlflow={'endpoint': 'https://mlflow.example'})['data'],
+        None,
+        'team',
+    )['mlflow']
+    assert bound['settings'] == {
+        'authType': 'kubernetes',
+        'workspacesEnabled': True,
+        'workspace': 'team',
+    }
+    basic = plugins.bind_plugins(
+        launcher(
+            mlflow={
+                'endpoint': 'https://mlflow.example',
+                'tls': {'insecureSkipVerify': True},
+                'timeout': '20s',
+                'settings': {
+                    'authType': 'basic-auth',
+                    'credentialSecretRef': {
+                        'usernameKey': 'username',
+                        'passwordKey': 'password',
+                    },
+                },
+            }
+        )['data'],
+        None,
+        'team',
+    )['mlflow']
+    assert basic['tls'] == {'insecureSkipVerify': True}
+    assert basic['timeout'] == '20s'
+    assert basic['env'] == [
+        {
+            'name': 'MLFLOW_TRACKING_USERNAME',
+            'valueFrom': {
+                'secretKeyRef': {
+                    'name': 'kfp-mlflow-credentials',
+                    'key': 'username',
+                }
+            },
+        },
+        {
+            'name': 'MLFLOW_TRACKING_PASSWORD',
+            'valueFrom': {
+                'secretKeyRef': {
+                    'name': 'kfp-mlflow-credentials',
+                    'key': 'password',
+                }
+            },
+        },
+    ]
+    for config, message in [
+        (
+            {'endpoint': 'https://m', 'settings': {'authType': 'bearer'}},
+            'tokenKey is required',
+        ),
+        ({'settings': {}}, 'must have an "endpoint"'),
+        (
+            {'endpoint': 'https://m', 'settings': {'authType': 'magic'}},
+            'Unsupported MLflow auth type',
+        ),
+    ]:
+        with pytest.raises(store.ApiError, match=message):
+            plugins.bind_plugins(launcher(mlflow=config)['data'], None, 'team')
+    with pytest.raises(store.ApiError, match='must be a string'):
+        plugins.bind_plugins(
+            launcher(mlflow=MLFLOW)['data'],
+            {'mlflow': {'experiment_name': 3}},
+            'team',
+        )

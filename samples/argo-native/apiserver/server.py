@@ -12,7 +12,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from . import storage_state, store
+from . import plugins, storage_state, store
 from .store import API_VERSION, GROUP, RESOURCES, VERSION, ApiError
 
 log = logging.getLogger('kfp-apiserver')
@@ -128,13 +128,20 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(400, 'BadRequest', f'invalid JSON body: {error}')
 
     def check_client(self):
-        """The TLS handshake already required a certificate signed by the
-        aggregator's front-proxy CA; the common name must also be one the
-        cluster allows to assert identities."""
+        """The TLS handshake verified any certificate presented against the
+        aggregator's front-proxy CA; one must have been presented, and its
+        common name must be one the cluster allows to assert identities."""
+        peer = getattr(self.connection, 'getpeercert', None)
+        certificate = (peer() if peer else None) or {}
+        if not certificate:
+            raise ApiError(
+                401,
+                'Unauthorized',
+                'a front-proxy client certificate is required',
+            )
         allowed = self.server.allowed_names
         if not allowed:
             return
-        certificate = self.connection.getpeercert() or {}
         names = {
             value
             for entry in certificate.get('subject', ())
@@ -168,7 +175,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def dispatch(self, method):
         try:
-            if self.server.verify_client:
+            # The kube-apiserver calls admission webhooks without the
+            # front-proxy certificate; that route is authenticated by the TLS
+            # server certificate alone and mutates nothing but the request.
+            if self.server.verify_client and not self.path.startswith(
+                plugins.WEBHOOK_PATH
+            ):
                 self.check_client()
             code, body = self.route(method)
             self.send_json(code, body)
@@ -189,6 +201,23 @@ class Handler(BaseHTTPRequestHandler):
             return 200, {'status': 'ok'}
         if method == 'GET' and segments == ['openapi', 'v2']:
             return 200, openapi_v2()
+        if url.path == plugins.WEBHOOK_PATH:
+            if method != 'POST':
+                raise ApiError(
+                    405, 'MethodNotAllowed', 'admission reviews are POSTed'
+                )
+            if self.server.webhook is None:
+                raise ApiError(
+                    501,
+                    'NotImplemented',
+                    'the plugin webhook is not configured on this server',
+                )
+            body = self.read_body()
+            if body is None:
+                raise ApiError(
+                    400, 'BadRequest', 'an AdmissionReview is required'
+                )
+            return 200, self.server.webhook.admit(body)
         if method == 'GET' and segments == ['apis']:
             if AGGREGATED_DISCOVERY in self.headers.get('Accept', ''):
                 # Legacy discovery serves this group; the aggregator falls back.
@@ -336,12 +365,14 @@ class Server(ThreadingHTTPServer):
         allowed_names=(),
         verify_client=False,
         storage_states=None,
+        webhook=None,
     ):
         super().__init__(address, Handler)
         self.store = object_store
         self.allowed_names = tuple(allowed_names)
         self.verify_client = verify_client
         self.storage_states = storage_states
+        self.webhook = webhook
 
 
 def serve(
@@ -353,22 +384,29 @@ def serve(
     allowed_names=(),
     host='',
     storage_states=None,
+    webhook=None,
 ):
-    """Serve over mTLS when a certificate and the front-proxy CA are given;
-    plain HTTP (local tests and development) otherwise."""
+    """Serve over TLS when a certificate is given, plain HTTP (local tests and
+    development) otherwise.
+
+    With the front-proxy CA, a client certificate it signed is verified
+    when presented and required on every route but the admission
+    webhook's, which the kube-apiserver calls without one.
+    """
     server = Server(
         (host, port),
         object_store,
         allowed_names,
         verify_client=bool(client_ca),
         storage_states=storage_states,
+        webhook=webhook,
     )
     if certificate:
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.minimum_version = ssl.TLSVersion.TLSv1_2
         context.load_cert_chain(certificate, key)
         if client_ca:
-            context.verify_mode = ssl.CERT_REQUIRED
+            context.verify_mode = ssl.CERT_OPTIONAL
             context.load_verify_locations(client_ca)
         server.socket = context.wrap_socket(server.socket, server_side=True)
     log.info(
@@ -380,10 +418,14 @@ def serve(
     return server
 
 
-def serve_in_thread(object_store, port=0, storage_states=None):
+def serve_in_thread(object_store, port=0, storage_states=None, webhook=None):
     """A plain-HTTP server on a loopback port for tests."""
     server = serve(
-        object_store, port=port, host='127.0.0.1', storage_states=storage_states
+        object_store,
+        port=port,
+        host='127.0.0.1',
+        storage_states=storage_states,
+        webhook=webhook,
     )
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -472,13 +514,14 @@ def main(argv=None):
         client_ca, allowed = cluster_front_proxy_config(tempfile.mkdtemp())
         log.info('front-proxy allowed names: %s', allowed)
     object_store = store.Store(args.database_url)
+    kubernetes = storage_state.LiveWorkflows()
     states = None
     if args.archive_cluster_name:
         states = storage_state.StorageStates(
             storage_state.ArchiveRows(
                 object_store.database, args.archive_cluster_name
             ),
-            storage_state.LiveWorkflows(),
+            kubernetes,
         )
     server = serve(
         object_store,
@@ -488,6 +531,7 @@ def main(argv=None):
         client_ca,
         allowed,
         storage_states=states,
+        webhook=plugins.Webhook(kubernetes),
     )
     server.serve_forever()
 

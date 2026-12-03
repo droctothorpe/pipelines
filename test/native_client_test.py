@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exercise the stock Client facade at its native HTTP boundary."""
 
+import base64
 import copy
 import json
 import sys
@@ -20,6 +21,7 @@ from kfp.server_api import ApiException
 sys.path.insert(
     0, str(Path(__file__).resolve().parents[1] / 'samples' / 'argo-native')
 )
+from apiserver import plugins as api_plugins  # noqa: E402
 from apiserver import server as api_server  # noqa: E402
 from apiserver import storage_state, store  # noqa: E402
 
@@ -107,6 +109,38 @@ class FakeArchiveRows:
         return True
 
 
+class FakeKubernetes:
+    """The webhook's view of the namespace: its ConfigMaps."""
+
+    def __init__(self, resources):
+        self.resources = resources
+
+    def get_config_map(self, namespace, name):
+        return self.resources.get(name)
+
+
+def admit_workflow(native_store, workflow):
+    """What the kube-apiserver stores after the plugin webhook: the status
+    and body of the create, denied as the Kubernetes API denies it."""
+    webhook = api_plugins.Webhook(FakeKubernetes(native_store['maps']))
+    response = webhook.admit(
+        {
+            'kind': 'AdmissionReview',
+            'request': {'uid': 'r', 'namespace': 'team', 'object': workflow},
+        }
+    )['response']
+    if not response['allowed']:
+        return response['status']['code'], {
+            'message': 'admission webhook denied the request: '
+            + response['status']['message']
+        }
+    if response.get('patch'):
+        workflow = store.json_patch(
+            workflow, json.loads(base64.b64decode(response['patch']))
+        )
+    return 201, workflow
+
+
 def aggregated_api(native_store, method, path, params, body, content_type):
     """Route a request the way the API server does, against the store."""
     states = storage_state.StorageStates(
@@ -158,16 +192,18 @@ def native_api(monkeypatch, tmp_path, native_store):
         elif path == '/argo/api/v1/info':
             body = {'managedNamespace': 'team'}
         elif path == '/argo/api/v1/workflows/team' and method == 'POST':
-            body = kwargs['json']['workflow']
-            body['metadata'].update(
-                uid=str(uuid4()),
-                name=f'submitted-run-{len(workflows)}',
-                namespace='team',
-                creationTimestamp='2026-01-01T00:00:00Z',
+            status, body = admit_workflow(
+                native_store, kwargs['json']['workflow']
             )
-            body['status'] = {'phase': 'Pending'}
-            workflows[body['metadata']['uid']] = body
-            status = 201
+            if status == 201:
+                body['metadata'].update(
+                    uid=str(uuid4()),
+                    name=f'submitted-run-{len(workflows)}',
+                    namespace='team',
+                    creationTimestamp='2026-01-01T00:00:00Z',
+                )
+                body['status'] = {'phase': 'Pending'}
+                workflows[body['metadata']['uid']] = body
         elif (
             path
             == '/kubernetes/apis/argoproj.io/v1alpha1/namespaces/team/workflows'
@@ -1615,10 +1651,10 @@ def test_plugins_bind_from_the_namespace_launcher_config(
     native_api, native_store
 ):
     """Plugins: a configured namespace tracks every run in MLflow unless the
-    input disables it; the run carries the resolved configuration and the two
-    hooks, and get_run reports stock's plugins_output from the start hook."""
-    from kfp.compiler import argo_plugins
-
+    input disables it. The client only records ``plugins_input``; the
+    deployment's admission webhook binds the configuration, the two hooks and
+    their templates into the stored Workflow, and get_run reports stock's
+    plugins_output from the start hook."""
     native_store['maps']['kfp-launcher'] = copy.deepcopy(LAUNCHER_MLFLOW)
     client, _, requests_seen = native_api
     result = client.create_run_from_pipeline_func(
@@ -1633,8 +1669,19 @@ def test_plugins_bind_from_the_namespace_launcher_config(
         for method, path, options in requests_seen
         if method == 'POST' and path == '/argo/api/v1/workflows/team'
     )
+    # The submission carries the request, not the decision.
+    assert submitted['metadata']['annotations'][
+        'pipelines.kubeflow.org/plugins-input'
+    ] == json.dumps({'mlflow': {'experiment_name': 'team-models'}})
+    assert (
+        'pipelines.kubeflow.org/plugins'
+        not in submitted['metadata']['annotations']
+    )
+    assert 'hooks' not in submitted['spec']
+    assert 'KFP_PLUGINS' in submitted['spec']['podSpecPatch']
+    stored = native_store['workflows'][result.run_id]
     payload = json.loads(
-        submitted['metadata']['annotations']['pipelines.kubeflow.org/plugins']
+        stored['metadata']['annotations']['pipelines.kubeflow.org/plugins']
     )
     assert payload == {
         'mlflow': {
@@ -1649,9 +1696,11 @@ def test_plugins_bind_from_the_namespace_launcher_config(
             'experiment_name': 'team-models',
         }
     }
-    assert submitted['spec']['hooks'] == argo_plugins.hooks()
-    assert 'KFP_PLUGINS' in submitted['spec']['podSpecPatch']
-    stored = native_store['workflows'][result.run_id]
+    assert stored['spec']['hooks'] == api_plugins.hooks()
+    assert [t['name'] for t in stored['spec']['templates']][-2:] == [
+        'kfp-plugins-start',
+        'kfp-plugins-exit',
+    ]
     _hook_node(
         stored,
         outputs={
@@ -1675,6 +1724,12 @@ def test_plugins_bind_from_the_namespace_launcher_config(
     assert run.task_count == len(run.tasks) == 1
 
 
+def _stored(native_store, requests_seen=None):
+    """The Workflow the last submission left in the cluster (the webhook's
+    patch makes it a different object from the request body)."""
+    return list(native_store['workflows'].values())[-1]
+
+
 def test_plugins_disabled_or_unconfigured(native_api, native_store):
     client, _, requests_seen = native_api
     # No namespace configuration and no input: an ordinary run.
@@ -1688,10 +1743,17 @@ def test_plugins_disabled_or_unconfigured(native_api, native_store):
     assert (
         'pipelines.kubeflow.org/plugins' not in plain['metadata']['annotations']
     )
+    assert (
+        'pipelines.kubeflow.org/plugins-input'
+        not in plain['metadata']['annotations']
+    )
     assert 'hooks' not in plain['spec']
-    assert client.get_run(plain['metadata']['uid']).plugins_output is None
-    # Input for an unconfigured plugin is an error, as stock failed run creation.
-    with pytest.raises(server_api.ApiException, match='not configured'):
+    stored = _stored(native_store)
+    assert 'hooks' not in stored['spec']
+    assert client.get_run(stored['metadata']['uid']).plugins_output is None
+    # Input for an unconfigured plugin is an error, as stock failed run
+    # creation: the webhook denies the create and the API reports it.
+    with pytest.raises(server_api.ApiException) as denied:
         client.create_run_from_pipeline_func(
             stock_program,
             arguments={'value': 'x'},
@@ -1699,6 +1761,8 @@ def test_plugins_disabled_or_unconfigured(native_api, native_store):
             namespace='team',
             plugins_input={'mlflow': {'experiment_name': 'e'}},
         )
+    assert denied.value.status == 400
+    assert "plugin 'mlflow' is not configured" in denied.value.body
     native_store['maps']['kfp-launcher'] = copy.deepcopy(LAUNCHER_MLFLOW)
     client.create_run_from_pipeline_func(
         stock_program,
@@ -1707,21 +1771,31 @@ def test_plugins_disabled_or_unconfigured(native_api, native_store):
         namespace='team',
         plugins_input={'mlflow': {'disabled': True}},
     )
-    opted_out = requests_seen[-1][2]['json']['workflow']
+    opted_out = _stored(native_store)
     assert (
         'pipelines.kubeflow.org/plugins'
         not in opted_out['metadata']['annotations']
     )
     assert 'hooks' not in opted_out['spec']
-    with pytest.raises(
-        server_api.ApiException, match='Unsupported plugins_input'
-    ):
+    with pytest.raises(server_api.ApiException) as denied:
         client.create_run_from_pipeline_func(
             stock_program,
             arguments={'value': 'x'},
             run_name='typo',
             namespace='team',
             plugins_input={'mlflow': {'experiment': 'e'}},
+        )
+    assert 'Unsupported plugins_input' in denied.value.body
+    # The client refuses only what is not even the right shape.
+    with pytest.raises(
+        server_api.ApiException, match='map plugin names to objects'
+    ):
+        client.create_run_from_pipeline_func(
+            stock_program,
+            arguments={'value': 'x'},
+            run_name='shape',
+            namespace='team',
+            plugins_input={'mlflow': 'yes'},
         )
 
 
@@ -1751,7 +1825,7 @@ def test_plugins_credentials_reference_the_fixed_secret(
         namespace='team',
     )
     payload = json.loads(
-        requests_seen[-1][2]['json']['workflow']['metadata']['annotations'][
+        _stored(native_store)['metadata']['annotations'][
             'pipelines.kubeflow.org/plugins'
         ]
     )['mlflow']
@@ -1782,13 +1856,14 @@ def test_plugins_credentials_reference_the_fixed_secret(
             'settings': {'authType': 'bearer'},
         }
     )
-    with pytest.raises(server_api.ApiException, match='tokenKey is required'):
+    with pytest.raises(server_api.ApiException) as denied:
         client.create_run_from_pipeline_func(
             stock_program,
             arguments={'value': 'x'},
             run_name='bearer',
             namespace='team',
         )
+    assert 'tokenKey is required' in denied.value.body
     # Stock's default auth is kubernetes with workspaces mapped to the namespace.
     launcher['data']['plugins.mlflow'] = json.dumps(
         {'endpoint': 'https://mlflow.example'}
@@ -1800,7 +1875,7 @@ def test_plugins_credentials_reference_the_fixed_secret(
         namespace='team',
     )
     payload = json.loads(
-        requests_seen[-1][2]['json']['workflow']['metadata']['annotations'][
+        _stored(native_store)['metadata']['annotations'][
             'pipelines.kubeflow.org/plugins'
         ]
     )['mlflow']
@@ -1812,8 +1887,9 @@ def test_plugins_credentials_reference_the_fixed_secret(
 
 
 def test_plugins_apply_to_recurring_runs(native_api, native_store, tmp_path):
+    """A schedule carries the request in its workflow metadata; the webhook
+    binds each Workflow the controller creates from it."""
     from kfp import compiler
-    from kfp.compiler import argo_plugins
 
     native_store['maps']['kfp-launcher'] = copy.deepcopy(LAUNCHER_MLFLOW)
     client, _, requests_seen = native_api
@@ -1833,13 +1909,12 @@ def test_plugins_apply_to_recurring_runs(native_api, native_store, tmp_path):
         for method, path, options in requests_seen
         if method == 'POST' and path == '/argo/api/v1/cron-workflows/team'
     )
-    assert schedule['spec']['workflowSpec']['hooks'] == argo_plugins.hooks()
-    payload = json.loads(
-        schedule['spec']['workflowMetadata']['annotations'][
-            'pipelines.kubeflow.org/plugins'
-        ]
+    assert 'hooks' not in schedule['spec']['workflowSpec']
+    annotations = schedule['spec']['workflowMetadata']['annotations']
+    assert 'pipelines.kubeflow.org/plugins' not in annotations
+    assert annotations['pipelines.kubeflow.org/plugins-input'] == json.dumps(
+        {'mlflow': {'experiment_name': 'nightly'}}
     )
-    assert payload['mlflow']['experiment_name'] == 'nightly'
 
 
 @dsl.component

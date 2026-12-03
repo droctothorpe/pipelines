@@ -41,6 +41,9 @@ DEFAULT_INGRESS_PRINCIPAL = (
 )
 # Per-namespace resources every namespace that runs pipelines needs.
 TENANT_RESOURCES = {'argo-workflow', 'kfp-cache', 'kfp-template-config'}
+# Marks a namespace that runs pipelines: the plugin admission webhook binds the
+# namespace's run plugins into every Workflow created there.
+PIPELINES_NAMESPACE_LABEL = 'pipelines.kubeflow.org/pipelines'
 # The Kubeflow profile controller binds these aggregated roles to namespace members.
 AGGREGATION = 'rbac.authorization.kubeflow.org/aggregate-to-kubeflow-'
 
@@ -312,10 +315,14 @@ def apiserver_resources(namespace, api_image, database_url=None, tls=None):
             [
                 {
                     # The front-proxy CA the aggregator signs its client
-                    # certificate with, published in kube-system.
+                    # certificate with, published in kube-system, and every
+                    # namespace's plugin configuration for the webhook.
                     'apiGroups': [''],
                     'resources': ['configmaps'],
-                    'resourceNames': ['extension-apiserver-authentication'],
+                    'resourceNames': [
+                        'extension-apiserver-authentication',
+                        'kfp-launcher',
+                    ],
                     'verbs': ['get'],
                 },
                 {
@@ -448,15 +455,59 @@ def apiserver_resources(namespace, api_image, database_url=None, tls=None):
                 'versionPriority': 15,
             },
         },
+        {
+            # Run plugins are bound on admission (stock bound them in its API
+            # server): every Workflow created in a pipelines namespace gets the
+            # namespace's plugins, whoever submits it.
+            'apiVersion': 'admissionregistration.k8s.io/v1',
+            'kind': 'MutatingWebhookConfiguration',
+            'metadata': {'name': f'{API_NAME}-{namespace}'},
+            'webhooks': [
+                {
+                    'name': f'workflows.{API_GROUP}',
+                    'admissionReviewVersions': ['v1'],
+                    'sideEffects': 'None',
+                    'failurePolicy': 'Fail',
+                    'matchPolicy': 'Equivalent',
+                    'timeoutSeconds': 10,
+                    'namespaceSelector': {
+                        'matchLabels': {PIPELINES_NAMESPACE_LABEL: 'enabled'}
+                    },
+                    'rules': [
+                        {
+                            'apiGroups': ['argoproj.io'],
+                            'apiVersions': ['v1alpha1'],
+                            'operations': ['CREATE'],
+                            'resources': ['workflows'],
+                            'scope': 'Namespaced',
+                        }
+                    ],
+                    'clientConfig': {
+                        'service': {
+                            'name': API_NAME,
+                            'namespace': namespace,
+                            'port': 443,
+                            'path': '/webhooks/workflows',
+                        },
+                        'caBundle': base64.b64encode(ca.encode()).decode(),
+                    },
+                }
+            ],
+        },
     ]
 
 
-def plugin_templates(namespace):
-    """The ``kfp-plugins`` WorkflowTemplate every pipeline namespace needs for
-    run plugins; the templates come from the SDK so pods run the same code."""
-    from kfp.compiler import argo_plugins
-
-    return argo_plugins.workflow_template(namespace)
+def pipelines_namespace(name):
+    """The label that puts a namespace behind the plugin webhook; applied
+    server-side it only claims the label on an existing namespace."""
+    return {
+        'apiVersion': 'v1',
+        'kind': 'Namespace',
+        'metadata': {
+            'name': name,
+            'labels': {PIPELINES_NAMESPACE_LABEL: 'enabled'},
+        },
+    }
 
 
 def mlflow_resources(namespace, kfp_base_url=''):
@@ -552,7 +603,7 @@ def tenant_resources(upstream, namespace, tenant, mlflow=False):
     repository with its credentials (the controller's own default is the
     quick-start's test plugin). Access for people comes from the aggregated
     Kubeflow roles."""
-    result = []
+    result = [pipelines_namespace(tenant)]
     for original in upstream:
         if original and (original['kind'], original['metadata']['name']) in {
             ('Secret', 'my-minio-cred'),
@@ -573,7 +624,6 @@ def tenant_resources(upstream, namespace, tenant, mlflow=False):
             if subject['name'] == 'argo':
                 subject['namespace'] = namespace
         result.append(resource)
-    result.append(plugin_templates(tenant))
     if mlflow:
         # The tenant tracks into the platform namespace's MLflow server.
         result.append(
@@ -609,13 +659,7 @@ def resources(
         raise ValueError(
             'An Istio gateway is only meaningful in multi-user mode.'
         )
-    result = [
-        {
-            'apiVersion': 'v1',
-            'kind': 'Namespace',
-            'metadata': {'name': namespace},
-        }
-    ]
+    result = [pipelines_namespace(namespace)]
     for original in upstream:
         if not original:
             continue
@@ -837,7 +881,6 @@ def resources(
             },
         }
     )
-    result.append(plugin_templates(namespace))
     result.extend(
         apiserver_resources(namespace, api_image, api_database_url, tls)
     )

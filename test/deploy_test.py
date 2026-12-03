@@ -175,7 +175,10 @@ def test_aggregated_api_is_registered_with_the_cluster():
         {
             'apiGroups': [''],
             'resources': ['configmaps'],
-            'resourceNames': ['extension-apiserver-authentication'],
+            'resourceNames': [
+                'extension-apiserver-authentication',
+                'kfp-launcher',
+            ],
             'verbs': ['get'],
         },
         {
@@ -204,10 +207,37 @@ def test_aggregated_api_is_registered_with_the_cluster():
     assert {'name': 'KFP_DB_URL', 'value': 'mysql://u:p@db/kfp'} in api['spec'][
         'template'
     ]['spec']['containers'][0]['env']
-    # No WorkflowTemplate is created or granted anywhere.
-    assert 'WorkflowTemplate' not in {
-        k for k in by_kind if k != 'WorkflowTemplate'
-    } or set(by_kind.get('WorkflowTemplate', {})) == {'kfp-plugins'}
+    # No WorkflowTemplate is created or granted anywhere; plugin hooks are
+    # bound on admission.
+    assert 'WorkflowTemplate' not in by_kind
+    webhook = by_kind['MutatingWebhookConfiguration']['kfp-apiserver-isolated']
+    (rule,) = webhook['webhooks']
+    assert rule['name'] == 'workflows.pipelines.kubeflow.org'
+    assert rule['failurePolicy'] == 'Fail'
+    assert rule['sideEffects'] == 'None'
+    assert rule['admissionReviewVersions'] == ['v1']
+    assert rule['rules'] == [
+        {
+            'apiGroups': ['argoproj.io'],
+            'apiVersions': ['v1alpha1'],
+            'operations': ['CREATE'],
+            'resources': ['workflows'],
+            'scope': 'Namespaced',
+        }
+    ]
+    assert rule['namespaceSelector'] == {
+        'matchLabels': {'pipelines.kubeflow.org/pipelines': 'enabled'}
+    }
+    assert rule['clientConfig']['service'] == {
+        'name': 'kfp-apiserver',
+        'namespace': 'isolated',
+        'port': 443,
+        'path': '/webhooks/workflows',
+    }
+    assert base64.b64decode(rule['clientConfig']['caBundle']).decode() == ca
+    assert by_kind['Namespace']['isolated']['metadata']['labels'] == {
+        'pipelines.kubeflow.org/pipelines': 'enabled'
+    }
     assert not any(
         'workflowtemplates' in rule.get('resources', [])
         for item in result
@@ -555,11 +585,15 @@ def test_multi_user_gateway_serves_pipeline_prefix_from_the_ingress_only():
 def test_tenant_bundle_prepares_a_namespace_for_the_cluster_wide_controller():
     module, upstream, _ = multi_user()
     result = module.tenant_resources(upstream, 'platform', 'team-a')
-    assert all(item['metadata']['namespace'] == 'team-a' for item in result)
+    assert all(
+        item['metadata'].get('namespace', item['metadata']['name']) == 'team-a'
+        for item in result
+    )
     names = sorted((item['kind'], item['metadata']['name']) for item in result)
     assert names == [
         ('ConfigMap', 'artifact-repositories'),
         ('ConfigMap', 'kfp-cache'),
+        ('Namespace', 'team-a'),
         ('Role', 'argo-workflow'),
         ('Role', 'kfp-cache'),
         ('Role', 'kfp-template-config'),
@@ -568,8 +602,17 @@ def test_tenant_bundle_prepares_a_namespace_for_the_cluster_wide_controller():
         ('RoleBinding', 'kfp-template-config'),
         ('Secret', 'my-minio-cred'),
         ('ServiceAccount', 'argo-workflow'),
-        ('WorkflowTemplate', 'kfp-plugins'),
     ]
+    # The label puts the tenant behind the plugin webhook; applied server-side
+    # it only claims that label on the profile's existing namespace.
+    assert result[0] == {
+        'apiVersion': 'v1',
+        'kind': 'Namespace',
+        'metadata': {
+            'name': 'team-a',
+            'labels': {'pipelines.kubeflow.org/pipelines': 'enabled'},
+        },
+    }
     offload = next(
         item
         for item in result

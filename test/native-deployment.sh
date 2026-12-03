@@ -25,6 +25,7 @@ cleanup() {
     kubectl --context "$context" -n "$namespace" get pods,workflows,events || true
     kubectl --context "$context" -n "$namespace" logs deployment/workflow-controller --tail=100 || true
     kubectl --context "$context" get apiservice v1alpha1.pipelines.kubeflow.org -o yaml || true
+    kubectl --context "$context" get mutatingwebhookconfiguration "kfp-apiserver-$namespace" -o yaml || true
     kubectl --context "$context" -n "$namespace" logs deployment/kfp-apiserver --tail=100 || true
     if [[ "${KFP_TEST_ISTIO:-}" == "true" ]]; then
       kubectl --context "$context" -n istio-system get pods || true
@@ -49,18 +50,6 @@ image="kfp-argo-demo:kfp-${image_digest#sha256:}"
 kind load docker-image --name "$cluster" "$image" kfp-argo-ui:test kfp-apiserver:test
 deploy_args=(--namespace "$namespace" --ui-image kfp-argo-ui:test --api-image kfp-apiserver:test)
 uv run python samples/argo-native/deploy.py "${deploy_args[@]}" > /tmp/native-install.yaml
-# The bundle carries Argo's CRDs and a WorkflowTemplate (the plugin hooks); one
-# apply cannot create both, so the first pass installs the CRDs and the second
-# pass, once they are established, the template.
-kubectl --context "$context" -n "$namespace" apply --server-side -f /tmp/native-install.yaml || true
-# A just-created CRD has no status yet and `kubectl wait` errors on it rather
-# than waiting, so poll until the condition can be read.
-for _ in $(seq 1 60); do
-  if kubectl --context "$context" wait --for condition=established --timeout=5s crd/workflowtemplates.argoproj.io 2>/dev/null; then
-    break
-  fi
-  sleep 2
-done
 kubectl --context "$context" -n "$namespace" apply --server-side -f /tmp/native-install.yaml
 for deployment in postgres minio workflow-controller argo-server kfp-argo-ui kfp-apiserver; do
   kubectl --context "$context" -n "$namespace" rollout status "deployment/$deployment" --timeout=180s

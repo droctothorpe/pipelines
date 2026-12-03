@@ -77,7 +77,8 @@ class ArchiveRows:
 
 
 class LiveWorkflows:
-    """The Kubernetes API for Workflows, with the pod's service account."""
+    """The Kubernetes API for Workflows and the plugin ConfigMap, with the
+    pod's service account."""
 
     def __init__(self, host=None, token=None, ca=None):
         import os
@@ -135,6 +136,12 @@ class LiveWorkflows:
         return self._request(
             'GET',
             f'/apis/argoproj.io/v1alpha1/namespaces/{namespace}/workflows/{name}',
+        )
+
+    def get_config_map(self, namespace, name):
+        """A namespace's ConfigMap, or None when it does not exist."""
+        return self._request(
+            'GET', f'/api/v1/namespaces/{namespace}/configmaps/{name}'
         )
 
     def patch_labels(self, namespace, name, labels):

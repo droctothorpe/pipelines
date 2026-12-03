@@ -312,8 +312,11 @@ def test_retry_normalizes_integral_float_factor_and_duration_aliases(tmp_path):
 def test_pods_opt_out_of_istio_sidecar_injection_as_stock_did(tmp_path):
     """Stock set sidecar.istio.io/inject=false on every pipeline pod, since a
     Kubeflow profile namespace may inject sidecars and a pod that runs to
-    completion cannot finish with one. Workflow-level pod metadata reaches
-    every pod, hooks included, and is not part of any cache identity."""
+    completion cannot finish with one.
+
+    Workflow-level pod metadata reaches every pod, hooks included, and
+    is not part of any cache identity.
+    """
 
     @dsl.pipeline(name='mesh')
     def pipeline():
@@ -347,7 +350,9 @@ def test_default_retry_leaves_the_policy_to_argo_as_stock_did(tmp_path):
     assert 'retryPolicy' not in task['retryStrategy']
 
     @dsl.component
-    def count_datasets(items: Optional[dsl.Input[List[dsl.Dataset]]] = None) -> int:
+    def count_datasets(
+        items: Optional[dsl.Input[List[dsl.Dataset]]] = None,
+    ) -> int:
         return len(items or [])
 
     @dsl.pipeline(name='retry-staged')
@@ -1710,7 +1715,8 @@ def test_pod_patch_carries_plugin_env_and_the_contract_names_the_task(tmp_path):
     assert '.mlflow' not in patch
     assert 'volumes' not in patch
     assert patch == argo_plugins.pod_patch()
-    # No hook templates travel with the pipeline; the deployment installs them.
+    # No hook templates travel with the pipeline; the admission webhook
+    # adds them to each run it binds plugins into.
     assert not any(
         t['name'].startswith('kfp-plugins')
         for t in manifest['spec']['templates']
@@ -1749,58 +1755,3 @@ def test_workspace_pod_patch_keeps_the_plugin_env(tmp_path):
     assert argo_workspace.USES_WORKSPACE in patch
     assert argo_workspace.VOLUMES in patch and argo_workspace.MOUNTS in patch
     assert patch.count('"KFP_PLUGINS"') == 2, 'env on both branches'
-
-
-def test_plugin_hook_templates_and_shared_workflow_template():
-    from kfp.compiler import argo_plugins
-
-    template = argo_plugins.workflow_template('team')
-    assert template['metadata'] == {
-        'name': 'kfp-plugins',
-        'namespace': 'team',
-        'labels': {'pipelines.kubeflow.org/resource': 'plugins'},
-    }
-    start, exit_ = template['spec']['templates']
-    for hook in (start, exit_):
-        assert hook['metadata']['annotations'] == {
-            'pipelines.kubeflow.org/plugin-step': 'true'
-        }
-        assert hook['inputs']['parameters'] == [
-            {'name': 'kfp-workspace-strings', 'default': '[]'}
-        ]
-        assert hook['container']['image'] == 'python:3.11'
-        assert hook['container']['command'][:2] == ['python', '-c']
-        assert '<kfp-plugins>' in hook['container']['command'][2]
-        names = [e['name'] for e in hook['container']['env']]
-        assert names == [
-            'KFP_ARGO_RUN_UID',
-            'KFP_ARGO_WORKFLOW_NAME',
-            'KFP_ARGO_NAMESPACE',
-            'KFP_RUN_DISPLAY_NAME',
-            'KFP_PIPELINE_ID',
-            'KFP_PIPELINE_VERSION_ID',
-        ]
-    assert start['container']['command'][3:] == ['start']
-    # One JSON document for every plugin's output, stock's plugins_output map.
-    assert start['outputs']['parameters'] == [
-        {
-            'name': 'plugins-output',
-            'valueFrom': {'path': '/tmp/kfp_plugins/plugins-output'},
-        }
-    ]
-    assert exit_['container']['command'][3:] == ['exit', '{{workflow.status}}']
-    assert argo_plugins.hooks() == {
-        'kfp-plugins-start': {
-            'expression': 'workflow.status == "Running"',
-            'templateRef': {
-                'name': 'kfp-plugins',
-                'template': 'kfp-plugins-start',
-            },
-        },
-        'exit': {
-            'templateRef': {
-                'name': 'kfp-plugins',
-                'template': 'kfp-plugins-exit',
-            }
-        },
-    }

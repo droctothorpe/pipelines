@@ -3,7 +3,6 @@
 
 import { argoRequest, getArgoWorkflow, listNativeItems, type ArgoWorkflow } from './Argo';
 import { bindArtifactRoot } from './NativeArtifacts';
-import { bindPlugins } from './NativePlugins';
 import { bindRootArtifacts, runArguments } from './NativeRootArtifacts';
 import { prepareArtifactLists } from './NativeArtifactLists';
 
@@ -168,7 +167,6 @@ export async function submitRun(
     artifactRoot.annotations['pipelines.kubeflow.org/pipeline-root'],
     namespace,
   );
-  const plugins = await bindPlugins(namespace);
   const labels = {
     ...version.metadata.labels,
     ...(version.metadata.uid ? { 'pipelines.kubeflow.org/version-id': version.metadata.uid } : {}),
@@ -185,7 +183,6 @@ export async function submitRun(
       labels,
       annotations: {
         ...artifactRoot.annotations,
-        ...plugins.annotations,
         ...parameterAnnotations(version, parameters),
         ...(name ? { 'pipelines.kubeflow.org/display-name': name } : {}),
         ...(description ? { 'pipelines.kubeflow.org/description': description } : {}),
@@ -194,7 +191,6 @@ export async function submitRun(
     spec: {
       ...(await prepareArtifactLists(namespace, artifactRoot.spec)),
       ...(serviceAccountName ? { serviceAccountName } : {}),
-      ...(Object.keys(plugins.hooks).length ? { hooks: plugins.hooks } : {}),
       arguments: runArguments(bound),
     },
   };

@@ -41,8 +41,6 @@ docker build -f samples/argo-native/Dockerfile.api -t kfp-apiserver:dev .
 
 uv run python samples/argo-native/deploy.py > /tmp/kfp-argo-deployment.yaml
 kubectl --context orbstack -n kfp-argo apply --server-side -f /tmp/kfp-argo-deployment.yaml
-# On a fresh cluster the first apply reports the `kfp-plugins` WorkflowTemplate
-# as unknown because Argo's CRDs are not established yet; apply once more.
 kubectl --context orbstack -n kfp-argo rollout status deploy/postgres
 kubectl --context orbstack -n kfp-argo rollout status deploy/minio
 kubectl --context orbstack -n kfp-argo rollout status deploy/workflow-controller
@@ -202,6 +200,15 @@ exists anywhere and nothing durable lives in etcd: live Workflows, CronWorkflows
 and the small per-namespace ConfigMaps (cache, launcher, schedule limits) are the
 working set, Argo's archive and these tables are the record.
 
+The same server is the deployment's admission webhook for Workflows: the
+`MutatingWebhookConfiguration` `kfp-apiserver-<ns>` sends every Workflow created
+in a namespace labelled `pipelines.kubeflow.org/pipelines=enabled` (the platform
+namespace and every `--tenant`) to `/webhooks/workflows`, where the namespace's
+[run plugins](#run-plugins) are bound into it before it is stored. The webhook
+reads one ConfigMap and the request; it needs the server to be up to admit a
+Workflow (`failurePolicy: Fail`), so a stopped `kfp-apiserver` stops run
+creation in those namespaces until it is back.
+
 A run's storage state is the `pipelines.kubeflow.org/storage-state` label on its
 workflow, so Argo Server's archive filters it in SQL. A run is archived when that
 label says so or when its experiment is archived; archiving an experiment writes
@@ -239,13 +246,14 @@ Stock's run plugins (`plugins_input` on run creation) are an in-process
 registry of handlers compiled into stock's API server, driver and launcher;
 MLflow is the only handler stock ships. The native stack mirrors that: the
 runtime handlers are registered in `kfp/dsl/argo_plugins.py` (`HANDLERS`), each
-with a submission twin in `kfp/client/_plugins.py` (`SUBMITTERS`) and
-`frontend/src/lib/NativePlugins.ts`, and the MLflow handler is the one shipped.
-A plugin is enabled for a namespace by a `plugins.<name>` key in its
+with a submission twin (`SUBMITTERS`) in the deployment's admission webhook,
+`samples/argo-native/apiserver/plugins.py`, and the MLflow handler is the one
+shipped. A plugin is enabled for a namespace by a `plugins.<name>` key in its
 `kfp-launcher` ConfigMap, the same place stock's multi-user deployments
-configured them; a key whose name has no registered handler is refused at
-submission, as is `plugins_input` for one. The native stack has no API-server
-`config.json` to fall back on, so the MLflow `endpoint` is required here:
+configured them; a key whose name has no registered handler makes the webhook
+refuse every run in the namespace, as it refuses `plugins_input` for one. The
+native stack has no API-server `config.json` to fall back on, so the MLflow
+`endpoint` is required here:
 
 ```yaml
 apiVersion: v1
@@ -276,15 +284,20 @@ MLflow, `experiment_name` and `experiment_id` override the default experiment
 per run. `deploy.py --mlflow` adds a tracking server and this ConfigMap to a
 deployment, which is what CI uses.
 
-What runs where: the SDK client and the UI resolve the ConfigMap at submission,
-bind every configured plugin in name order and set the
-`pipelines.kubeflow.org/plugins` annotation (bound blocks keyed by plugin name)
-plus two Argo workflow hooks. The hooks run the `kfp-plugins` WorkflowTemplate
-that `deploy.py` installs in every pipeline namespace: a start pod dispatches
-run start to every bound handler and writes the `plugins_output` map (a plugin
-that fails is `PLUGIN_FAILED` with its message and the run proceeds, as stock's
-run creation continued past a failing plugin), and an exit pod dispatches run
-end with the workflow's status. Every pod receives the configuration and the
+What runs where: stock bound plugins in its API server, which every run went
+through; natively every Workflow created in a pipelines namespace goes through
+the `kfp-apiserver` admission webhook instead, whoever creates it (the SDK, the
+UI, `argo submit`, `kubectl create`, the controller for a CronWorkflow). The
+submitter only records `plugins_input`, when given, in the
+`pipelines.kubeflow.org/plugins-input` annotation. The webhook resolves the
+ConfigMap, binds every configured plugin in name order and writes the
+`pipelines.kubeflow.org/plugins` annotation (bound blocks keyed by plugin name),
+two Argo workflow hooks and the two hook templates into the stored Workflow; a
+namespace with no plugins configured gets its Workflows back untouched. A start
+pod dispatches run start to every bound handler and writes the `plugins_output`
+map (a plugin that fails is `PLUGIN_FAILED` with its message and the run
+proceeds, as stock's run creation continued past a failing plugin), and an exit
+pod dispatches run end with the workflow's status. Every pod receives the configuration and the
 plugins' credential env through the compiled pod patch, and the embedded bridge
 dispatches task start and end around each Python component; for MLflow that is
 a nested run per task, `MLFLOW_RUN_ID`, `MLFLOW_TRACKING_URI` and
@@ -292,7 +305,10 @@ a nested run per task, `MLFLOW_RUN_ID`, `MLFLOW_TRACKING_URI` and
 and the task's inputs, scalar metrics and status recorded, as stock's launcher
 did. Hook pods are not pipeline tasks; run listings and the graph leave them
 out. Adding a handler changes the runtime blob, so every cache identity moves
-with it (as with any runtime change). See `docs/compatibility.md` (C57 and its
+with it (as with any runtime change). A package compiled before the pod patch
+existed is admitted with a warning (its tasks run untracked until recompiled);
+a Workflow using `workflowTemplateRef` in a namespace with plugins is refused,
+since the hook templates are inlined. See `docs/compatibility.md` (C57 and its
 L rows) for what differs from stock.
 
 ## Compile and submit

@@ -3,6 +3,8 @@ FROM python:3.11-slim
 # databases a cluster runs Argo's archive on.
 RUN pip install --no-cache-dir 'psycopg[binary]==3.3.9' 'PyMySQL==1.2.4'
 COPY samples/argo-native/apiserver /app/apiserver
+# The plugin runtime the admission webhook embeds in every run's hook templates.
+COPY sdk/python/kfp/dsl/argo_plugins.py /app/apiserver/argo_plugins_runtime.py
 WORKDIR /app
 USER 65532
 ENTRYPOINT ["python", "-m", "apiserver"]

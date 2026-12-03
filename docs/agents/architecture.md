@@ -44,16 +44,22 @@ UI `NativeRootArtifacts.ts`): a run argument's URI becomes an Argo input artifac
 plus the `kfp-uri-`/`kfp-meta-` parameters consumers already read.
 
 Run plugins follow the same shape and mirror stock's in-process handler
-registry: the submitter (client `_plugins.py` or UI `NativePlugins.ts`) binds
-every `plugins.<name>` block of the namespace's `kfp-launcher` ConfigMap that has
-a registered submitter into the `pipelines.kubeflow.org/plugins` annotation
-(keyed by plugin name) and two Argo workflow hooks; the hooks run the shared
-`kfp-plugins` WorkflowTemplate the deployment installs, whose pods dispatch run
-start and end to every handler in `dsl/argo_plugins.py` (`HANDLERS`, stdlib
-only, embedded like the runtime); the compiled workflow-level pod patch turns the
-annotation into `KFP_PLUGINS` env plus every plugin's credential env for every
-pod; and the bridge dispatches task start and end. A new plugin is a `Handler`
-subclass registered there with a `Submitter` twin in the client and the UI.
+registry, bound where stock bound them: on the server, for every run. The
+`kfp-apiserver` admission webhook (`apiserver/plugins.py`, registered by a
+`MutatingWebhookConfiguration` for Workflow creation in namespaces labelled
+`pipelines.kubeflow.org/pipelines=enabled`) binds every `plugins.<name>` block of
+the namespace's `kfp-launcher` ConfigMap that has a registered submitter, honours
+the submitter's `pipelines.kubeflow.org/plugins-input` annotation (stock's
+`plugins_input`), and writes the `pipelines.kubeflow.org/plugins` annotation
+(keyed by plugin name), two Argo workflow hooks and the two hook templates into
+the Workflow before it is stored. The hook pods dispatch run start and end to
+every handler in `dsl/argo_plugins.py` (`HANDLERS`, stdlib only, embedded in the
+template command like the runtime); the compiled workflow-level pod patch turns
+the annotation into `KFP_PLUGINS` env plus every plugin's credential env for
+every pod; and the bridge dispatches task start and end. The SDK client and the
+UI carry no plugin logic beyond the input annotation and reading
+`plugins_output` back. A new plugin is a `Handler` subclass registered in the
+runtime with a `Submitter` twin in the webhook.
 
 The browser reads the aggregated API for experiments, pipelines and versions and
 Argo resources for runs and schedules. Argo Server provides hydrated/offloaded status and

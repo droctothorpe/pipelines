@@ -425,20 +425,13 @@ class NativeBackend:
         supplied = (runtime_config.parameters or {}) if runtime_config else {}
         return bind_root_artifacts(manifest, spec, supplied, root, namespace)
 
-    def _bind_plugins(self, spec, namespace, plugins_input, display_name):
-        """Stock enabled a configured plugin for every run unless the input
-        disabled it; the annotation and hooks carry that decision."""
-        from kfp.client._plugins import bind_plugins, warn_if_tasks_untracked
+    def _plugin_annotations(self, plugins_input):
+        """Stock enabled every configured plugin unless the input disabled it;
+        the deployment's admission webhook makes that decision for every
+        Workflow, so the run only carries what was asked."""
+        from kfp.client._plugins import plugins_input_annotation
 
-        annotations, hooks = bind_plugins(
-            lambda name: self._config_map(namespace, name),
-            plugins_input,
-            namespace,
-        )
-        if hooks:
-            spec['hooks'] = hooks
-            warn_if_tasks_untracked(spec, display_name)
-        return annotations
+        return plugins_input_annotation(plugins_input)
 
     def _config_map(self, namespace, name):
         return self.transport.request(
@@ -645,11 +638,7 @@ class NativeBackend:
             labels[VERSION_ID] = manifest['metadata']['uid']
         if root:
             annotations['pipelines.kubeflow.org/pipeline-root'] = root
-        annotations.update(
-            self._bind_plugins(
-                spec, namespace, run.plugins_input, run.display_name
-            )
-        )
+        annotations.update(self._plugin_annotations(run.plugins_input))
         prefix = (
             re.sub('[^a-z0-9-]', '-', run.display_name.lower()).strip('-')[:48]
             or 'run'
@@ -1335,12 +1324,7 @@ class NativeBackend:
         if root:
             workflow_annotations['pipelines.kubeflow.org/pipeline-root'] = root
         workflow_annotations.update(
-            self._bind_plugins(
-                workflow,
-                namespace,
-                recurring_run.plugins_input,
-                recurring_run.display_name,
-            )
+            self._plugin_annotations(recurring_run.plugins_input)
         )
         semaphore = None
         if configuration['max_concurrency'] > 1:

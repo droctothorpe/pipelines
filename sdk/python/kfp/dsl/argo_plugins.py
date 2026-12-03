@@ -31,12 +31,7 @@ from pathlib import Path
 
 ANNOTATION = 'pipelines.kubeflow.org/plugins'
 ENV = 'KFP_PLUGINS'
-# Marks the compiled hook templates so run and task listings skip their nodes.
-STEP_ANNOTATION = 'pipelines.kubeflow.org/plugin-step'
 START_HOOK = 'kfp-plugins-start'
-EXIT_HOOK = 'exit'
-START_TEMPLATE = 'kfp-plugins-start'
-EXIT_TEMPLATE = 'kfp-plugins-exit'
 CREDENTIAL_SECRET = 'kfp-mlflow-credentials'
 OUTPUT_DIRECTORY = '/tmp/kfp_plugins'
 # The start hook's one output parameter: the plugins_output map as JSON.
