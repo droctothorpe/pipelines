@@ -33,6 +33,9 @@ describe('stock upload form native import', () => {
   it('creates stable content-named versions without changing execution or copying server identity', async () => {
     const result = await importTemplate(JSON.stringify(resource), 'team', options);
     expect(result.metadata.name).toMatch(/^human-pipeline-[a-f0-9]{12}$/);
+    // The file is a WorkflowTemplate package; the stored version is an API object.
+    expect(result.apiVersion).toBe('pipelines.kubeflow.org/v1alpha1');
+    expect(result.kind).toBe('PipelineVersion');
     expect(result.spec).toEqual(resource.spec);
     expect(result.metadata.uid).toBeUndefined();
     expect(result.metadata.resourceVersion).toBeUndefined();
@@ -65,6 +68,22 @@ describe('stock upload form native import', () => {
     await expect(
       importTemplate('{"pipelineInfo":{"name":"old"}}', 'team', options),
     ).rejects.toThrow('native WorkflowTemplate');
+  });
+  it('stores only the workflow spec of a scheduled or templated package', async () => {
+    const templated = {
+      ...resource,
+      spec: { ...resource.spec, workflowMetadata: { labels: { stale: 'label' } } },
+    };
+    const imported = await importTemplate(JSON.stringify(templated), 'team', options);
+    expect(imported.spec).toEqual(resource.spec);
+    const scheduled = {
+      ...resource,
+      kind: 'CronWorkflow',
+      spec: { schedules: ['0 * * * *'], workflowSpec: templated.spec },
+    };
+    expect((await importTemplate(JSON.stringify(scheduled), 'team', options)).spec).toEqual(
+      resource.spec,
+    );
   });
   it('keeps long version resource names inside Kubernetes DNS limits', async () => {
     const imported = await importTemplate(JSON.stringify(resource), 'team', {

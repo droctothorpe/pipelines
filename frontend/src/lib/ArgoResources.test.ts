@@ -13,8 +13,8 @@ import {
 } from './ArgoResources';
 
 const version: NativeResource = {
-  apiVersion: 'argoproj.io/v1alpha1',
-  kind: 'WorkflowTemplate',
+  apiVersion: 'pipelines.kubeflow.org/v1alpha1',
+  kind: 'PipelineVersion',
   metadata: {
     name: 'pipeline-abc123',
     labels: {
@@ -53,15 +53,20 @@ it('creates versions without an update/overwrite fallback', async () => {
     'fetch',
     vi.fn(async () => new Response('{}', { status: 409 })),
   );
-  await expect(createResource('team', 'workflow-templates', version)).rejects.toThrow('409');
+  await expect(createResource('team', 'pipeline-versions', version)).rejects.toThrow('409');
   expect(fetch).toHaveBeenCalledTimes(1);
-  expect(vi.mocked(fetch).mock.calls[0][1]?.method).toBe('POST');
+  const [url, options] = vi.mocked(fetch).mock.calls[0];
+  expect(options?.method).toBe('POST');
+  // Versions are objects of the aggregated API, never WorkflowTemplates.
+  expect(url).toBe(
+    '/kubernetes/apis/pipelines.kubeflow.org/v1alpha1/namespaces/team/pipelineversions',
+  );
 });
 
 it('rejects manifests targeting another namespace', async () => {
   mock();
   await expect(
-    createResource('team', 'workflow-templates', {
+    createResource('team', 'pipeline-versions', {
       ...version,
       metadata: { ...version.metadata, namespace: 'someone-else' },
     }),
@@ -79,8 +84,16 @@ it('submits native workflows with version and experiment labels', async () => {
   expect(url).toBe('/argo/api/v1/workflows/team');
   expect(options?.headers).toMatchObject({ Authorization: 'Bearer test-namespace-token' });
   const body = JSON.parse(options?.body as string);
-  expect(body.workflow.spec.workflowTemplateRef.name).toBe(version.metadata.name);
+  // The version's spec is submitted inline; nothing references a cluster template.
+  expect(body.workflow.spec.workflowTemplateRef).toBeUndefined();
+  expect(
+    body.workflow.metadata.annotations['pipelines.kubeflow.org/workflow-template'],
+  ).toBeUndefined();
   expect(body.workflow.metadata.labels['pipelines.kubeflow.org/experiment']).toBe('experiment-a');
+  expect(body.workflow.metadata.labels['pipelines.kubeflow.org/storage-state']).toBe('AVAILABLE');
+  expect(
+    body.workflow.metadata.annotations['pipelines.kubeflow.org/storage-state'],
+  ).toBeUndefined();
   // No root anywhere: the run follows the namespace's default repository.
   expect(body.workflow.metadata.annotations['pipelines.kubeflow.org/pipeline-root']).toBe(
     's3://argo-artifacts',
@@ -178,28 +191,31 @@ it.each([
   expect(body.metadata.annotations['pipelines.kubeflow.org/artifact-key-prefix']).toBe('a/b/');
   // The entry serving the root is selected; artifacts stay key-only.
   expect(body.spec.artifactRepositoryRef).toEqual({ key: entry });
-  expect(body.spec.workflowTemplateRef.name).toBe(version.metadata.name);
+  expect(body.spec.templates).toEqual(compiled.spec!.templates);
+  expect(body.spec.workflowTemplateRef).toBeUndefined();
   expect(JSON.stringify(compiled)).toBe(before);
 });
 
-it('deletes only the experiment ConfigMap, using its UID precondition', async () => {
+it('deletes only the experiment object, using its UID precondition', async () => {
   mock();
   await expect(
     deleteExperiment('team', {
-      apiVersion: 'v1',
-      kind: 'ConfigMap',
+      apiVersion: 'pipelines.kubeflow.org/v1alpha1',
+      kind: 'Experiment',
       metadata: { name: 'experiment-a' },
     }),
   ).rejects.toThrow('UID is missing');
   expect(fetch).not.toHaveBeenCalled();
   await deleteExperiment('team', {
-    apiVersion: 'v1',
-    kind: 'ConfigMap',
+    apiVersion: 'pipelines.kubeflow.org/v1alpha1',
+    kind: 'Experiment',
     metadata: { name: 'experiment-a', uid: 'uid-a' },
   });
   expect(fetch).toHaveBeenCalledTimes(1);
   const [url, options] = vi.mocked(fetch).mock.calls[0];
-  expect(url).toBe('/kubernetes/api/v1/namespaces/team/configmaps/experiment-a');
+  expect(url).toBe(
+    '/kubernetes/apis/pipelines.kubeflow.org/v1alpha1/namespaces/team/experiments/experiment-a',
+  );
   expect(JSON.parse(options?.body as string).preconditions).toEqual({ uid: 'uid-a' });
 });
 

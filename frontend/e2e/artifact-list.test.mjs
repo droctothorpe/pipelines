@@ -59,7 +59,7 @@ test(
         nodeNamed(completed, 'consume').outputs.parameters.find((p) => p.name === 'Output').value,
         '7',
       );
-      const versions = await json(`/argo/api/v1/workflow-templates/${namespace}`);
+      const versions = await json(`/kubernetes/apis/pipelines.kubeflow.org/v1alpha1/namespaces/${namespace}/pipelineversions`);
       const stored = versions.items.find((v) => v.metadata.uid === version.version_id);
       const original = stored.spec.templates.find((t) =>
         t.initContainers?.some((c) => c.name === 'kfp-stage-artifacts'),

@@ -37,6 +37,7 @@ import {
   createResource,
   submitRun,
   parameterAnnotations,
+  NATIVE_API_VERSION,
   type NativeResource,
 } from 'src/lib/ArgoResources';
 import {
@@ -104,14 +105,13 @@ export function NativeNewExperiment() {
                 setBusy(true);
                 try {
                   const resource: NativeResource = {
-                    apiVersion: 'v1',
-                    kind: 'ConfigMap',
+                    apiVersion: NATIVE_API_VERSION,
+                    kind: 'Experiment',
                     metadata: {
                       name: `experiment-${crypto.randomUUID().slice(0, 12)}`,
                       namespace,
-                      labels: { 'pipelines.kubeflow.org/resource': 'experiment' },
                     },
-                    data: { displayName: name.trim(), description, storageState: 'AVAILABLE' },
+                    spec: { displayName: name.trim(), description, storageState: 'AVAILABLE' },
                   };
                   const created = await createResource(namespace, 'experiments', resource);
                   await client.invalidateQueries({
@@ -218,10 +218,7 @@ export function NativeNewRun() {
         version,
         versionName ||
           clone.data?.metadata.labels?.['pipelines.kubeflow.org/version-id'] ||
-          clone.data?.spec.workflowTemplateRef?.name ||
-          clone.data?.metadata.annotations?.['pipelines.kubeflow.org/workflow-template'] ||
-          cloneSchedule?.metadata.labels?.['pipelines.kubeflow.org/version-id'] ||
-          cloneSchedule?.spec?.workflowSpec?.workflowTemplateRef?.name,
+          cloneSchedule?.metadata.labels?.['pipelines.kubeflow.org/version-id'],
       ),
     ) ||
     // A pipeline without a version (from "Create experiment") selects its newest version.
@@ -315,18 +312,14 @@ export function NativeNewRun() {
   // experiment, creating it on first use; the SDK client does the same.
   const defaultExperiment = async () => {
     const existing = (inventory.experiments.data || []).find(
-      (entry) => entry.data?.displayName === 'Default',
+      (entry) => entry.spec?.displayName === 'Default',
     );
     if (existing) return existing;
     const created = await createResource(namespace, 'experiments', {
-      apiVersion: 'v1',
-      kind: 'ConfigMap',
-      metadata: {
-        name: `experiment-${crypto.randomUUID().slice(0, 12)}`,
-        namespace,
-        labels: { 'pipelines.kubeflow.org/resource': 'experiment' },
-      },
-      data: { displayName: 'Default', description: '', storageState: 'AVAILABLE' },
+      apiVersion: NATIVE_API_VERSION,
+      kind: 'Experiment',
+      metadata: { name: `experiment-${crypto.randomUUID().slice(0, 12)}`, namespace },
+      spec: { displayName: 'Default', description: '', storageState: 'AVAILABLE' },
     });
     await client.invalidateQueries({ queryKey: ['native', namespace, 'experiments'] });
     return created;
@@ -365,13 +358,12 @@ export function NativeNewRun() {
               labels: {
                 ...labels,
                 [EXPERIMENT]: resourceId(chosen),
+                'pipelines.kubeflow.org/storage-state': 'AVAILABLE',
               },
               annotations: {
                 ...artifactRoot.annotations,
                 ...plugins.annotations,
                 ...parameterAnnotations(version, submitted),
-                'pipelines.kubeflow.org/storage-state': 'AVAILABLE',
-                'pipelines.kubeflow.org/workflow-template': version.metadata.name,
               },
             },
             workflowSpec: {
@@ -434,7 +426,7 @@ export function NativeNewRun() {
             }}
           />
           {recurring && (
-            <Tooltip title='Native schedules pin a WorkflowTemplate version. Upload a new schedule to change versions.'>
+            <Tooltip title='Native schedules pin a pipeline version. Upload a new schedule to change versions.'>
               <FormControlLabel
                 control={<Checkbox checked={false} disabled color='primary' />}
                 label='Always use the latest pipeline version'

@@ -123,7 +123,9 @@ test(
       await page.goto(`${origin}/argo.html?namespace=${namespace}`);
       await connect(page, editor);
       // Give this verification pair private cache keys without clearing any existing run.
-      const original = await json(`/argo/api/v1/workflow-templates/${namespace}/${versionName}`);
+      const original = await json(
+        `/kubernetes/apis/pipelines.kubeflow.org/v1alpha1/namespaces/${namespace}/pipelineversions/${versionName}`,
+      );
       const freshSpec = structuredClone(original.spec),
         salt = randomUUID();
       for (const template of freshSpec.templates)
@@ -154,7 +156,7 @@ test(
         mimeType: 'application/yaml',
         buffer: Buffer.from(JSON.stringify(fresh)),
       });
-      const uploaded = await saveResponse(page, '/workflow-templates/', () =>
+      const uploaded = await saveResponse(page, '/pipelineversions', () =>
         page.getByRole('button', { name: 'Create', exact: true }).click(),
       );
       versionName = uploaded.metadata.name;
@@ -167,7 +169,7 @@ test(
       await page
         .getByLabel('Description', { exact: true })
         .fill('Native Argo end-to-end verification');
-      const experiment = await saveResponse(page, '/configmaps', () =>
+      const experiment = await saveResponse(page, '/experiments', () =>
         page.getByRole('button', { name: 'Next', exact: true }).click(),
       );
       report.experiment = experiment.metadata.name;
@@ -306,7 +308,9 @@ test(
         .waitFor();
 
       // Add a native approval gate without introducing any KFP controller.
-      const version = await json(`/argo/api/v1/workflow-templates/${namespace}/${versionName}`);
+      const version = await json(
+        `/kubernetes/apis/pipelines.kubeflow.org/v1alpha1/namespaces/${namespace}/pipelineversions/${versionName}`,
+      );
       const spec = structuredClone(version.spec);
       delete spec.workflowMetadata;
       const root = spec.templates.find((template) => template.name === spec.entrypoint);
@@ -380,21 +384,15 @@ test(
       await page.getByRole('button', { name: 'Archive', exact: true }).click();
       await page.getByRole('button', { name: 'Confirm', exact: true }).click();
       await page.waitForURL(/#\/archive\/runs/);
-      assert.equal(
-        (
-          await json(
-            `/kubernetes/api/v1/namespaces/${namespace}/configmaps/run-${first.metadata.uid}`,
-          )
-        ).data.storageState,
-        'ARCHIVED',
+      // The API server labelled the live workflow and its archived row.
+      const labelled = await json(
+        `/kubernetes/apis/argoproj.io/v1alpha1/namespaces/${namespace}/workflows/${first.metadata.name}`,
       );
+      assert.equal(labelled.metadata.uid, first.metadata.uid);
+      assert.equal(labelled.metadata.labels['pipelines.kubeflow.org/storage-state'], 'ARCHIVED');
       assert.equal(
-        (
-          await json(
-            `/kubernetes/apis/argoproj.io/v1alpha1/namespaces/${namespace}/workflows/${first.metadata.name}`,
-          )
-        ).metadata.uid,
-        first.metadata.uid,
+        (await json(archivePath)).metadata.labels['pipelines.kubeflow.org/storage-state'],
+        'ARCHIVED',
       );
       // Simulate subsequent controller TTL/GC only for this test-owned workflow.
       kubectl(['delete', 'workflow', first.metadata.name]);
@@ -402,6 +400,7 @@ test(
         prepared = Object.values(archived.status.nodes).find(
           (node) => node.displayName === 'prepare',
         );
+      assert.equal(archived.metadata.labels['pipelines.kubeflow.org/storage-state'], 'ARCHIVED');
       assert.deepEqual(await json(metadataPath(archived, prepared, true)), taskMetadata[0]);
       await openTask(page, first, 'prepare');
       await page.getByRole('link', { name: 'system.Dataset@0.0.1', exact: true }).waitFor();
@@ -416,7 +415,7 @@ test(
 
       // Group deletion remains a native API operation; the stock UI has no Delete experiment button.
       await api(
-        `/kubernetes/api/v1/namespaces/${namespace}/configmaps/${experiment.metadata.name}`,
+        `/kubernetes/apis/pipelines.kubeflow.org/v1alpha1/namespaces/${namespace}/experiments/${experiment.metadata.name}`,
         {
           method: 'DELETE',
           body: JSON.stringify({
@@ -430,9 +429,7 @@ test(
       await waitFor(
         async () =>
           !(
-            await json(
-              `/kubernetes/api/v1/namespaces/${namespace}/configmaps?labelSelector=pipelines.kubeflow.org%2Fresource%3Dexperiment`,
-            )
+            await json(`/kubernetes/apis/pipelines.kubeflow.org/v1alpha1/namespaces/${namespace}/experiments`)
           ).items.some((item) => item.metadata.uid === experiment.metadata.uid),
         'experiment deletion',
       );

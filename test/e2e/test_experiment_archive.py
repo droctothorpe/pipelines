@@ -82,10 +82,21 @@ def test_archive_cascade_and_restore(client, record, tmp_path):
         assert artifact['metadata']['value'] == value
         assert artifact['producer']['run'] == original['uid']
         client.unarchive_experiment(experiment.experiment_id)
-        assert client.get_run(run.run_id).storage_state == 'ARCHIVED'
+        # Derived state: the run was never written, so it is visible again.
+        assert client.get_run(run.run_id).storage_state == 'AVAILABLE'
         assert (
             client.get_recurring_run(schedule.recurring_run_id).status
             == 'DISABLED'
+        )
+        # A single completed run: the API server writes the label wherever the
+        # workflow lives now (etcd, Argo's archive row, or both).
+        client.archive_run(run.run_id)
+        assert client.get_run(run.run_id).storage_state == 'ARCHIVED'
+        assert (
+            support.workflow(client, client.get_run(run.run_id))['metadata'][
+                'labels'
+            ]['pipelines.kubeflow.org/storage-state']
+            == 'ARCHIVED'
         )
         client.unarchive_run(run.run_id)
         assert client.get_run(run.run_id).storage_state == 'AVAILABLE'

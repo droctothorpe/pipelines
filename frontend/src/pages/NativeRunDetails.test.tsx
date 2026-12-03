@@ -175,22 +175,21 @@ function setup(
       if (url.includes('/archived-workflows/uid-one')) return new Response(JSON.stringify(current));
       if (url.includes('/archived-workflows')) return new Response(JSON.stringify({ items: [] }));
       if (url.includes('/pods?')) return new Response(JSON.stringify({ items: [] }));
-      if (url.includes('/configmaps') && !url.includes('resource%3Dexperiment'))
-        return new Response(JSON.stringify({ items: [] }));
-      if (url.includes('/configmaps'))
+      if (url.includes('/configmaps')) return new Response(JSON.stringify({ items: [] }));
+      if (url.includes('/pipelines.kubeflow.org/v1alpha1/namespaces/argo/experiments'))
         return new Response(
           JSON.stringify({
             items: [
               {
-                apiVersion: 'v1',
-                kind: 'ConfigMap',
+                apiVersion: 'pipelines.kubeflow.org/v1alpha1',
+                kind: 'Experiment',
                 metadata: { name: 'training', uid: 'experiment-uid', resourceVersion: '1' },
-                data: { displayName: 'Human training', description: 'Training group' },
+                spec: { displayName: 'Human training', description: 'Training group' },
               },
             ],
           }),
         );
-      if (url.includes('/workflow-templates') || url.includes('/cron-workflows'))
+      if (url.includes('/pipelines.kubeflow.org/') || url.includes('/cron-workflows'))
         return new Response(JSON.stringify({ items: [] }));
       if (url.startsWith('/kubernetes/apis/argoproj.io/'))
         return new Response(
@@ -252,7 +251,7 @@ async function click(name: string) {
 const loaded = () => screen.findByRole('button', { name: 'prepare', exact: true });
 
 describe('stock run presentation with native data', () => {
-  it('filters experiment membership and displays the ConfigMap display name', async () => {
+  it('filters experiment membership and displays the experiment display name', async () => {
     setup('/experiments/details/training', [
       {
         ...run,
@@ -421,7 +420,15 @@ describe('toolbar actions', () => {
   });
 
   it('offers Restore instead of Archive for an archived run and disables retry', async () => {
-    const { confirm } = setup(undefined, [], { live: false });
+    // Archival is the storage-state label the API server wrote, not SQL persistence.
+    const archived = {
+      ...run,
+      metadata: {
+        ...run.metadata,
+        labels: { ...run.metadata.labels, 'pipelines.kubeflow.org/storage-state': 'ARCHIVED' },
+      },
+    };
+    const { confirm } = setup(undefined, [], { live: false, run: archived });
     await loaded();
     expect(screen.queryByRole('button', { name: 'Archive' })).toBeNull();
     expect(button('Restore')).toBeEnabled();

@@ -63,7 +63,7 @@ class NativeTransport:
                 )
             else:
                 resource = re.fullmatch(
-                    r'/argo/api/v1/(workflows|workflow-templates|cron-workflows)/([^/]+)(/[^/]+)?',
+                    r'/argo/api/v1/(workflows|cron-workflows)/([^/]+)(/[^/]+)?',
                     path,
                 )
                 if resource:
@@ -76,7 +76,6 @@ class NativeTransport:
                     if body is not None:
                         key = {
                             'workflows': 'workflow',
-                            'workflow-templates': 'template',
                             'cron-workflows': 'cronWorkflow',
                         }[kind]
                         body = body.get(key, body)

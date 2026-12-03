@@ -128,7 +128,7 @@ describe('native resource adapter for the stock UI', () => {
     );
     const metadataRequest = vi
       .mocked(fetch)
-      .mock.calls.find(([path]) => String(path).includes('/kubernetes/apis/'));
+      .mock.calls.find(([path]) => String(path).includes('/kubernetes/apis/argoproj.io/'));
     expect(new Headers(metadataRequest?.[1]?.headers).get('Accept')).toContain(
       'as=PartialObjectMetadataList',
     );
@@ -163,7 +163,7 @@ describe('native resource adapter for the stock UI', () => {
         ),
       ),
     );
-    for (const kind of ['workflow-templates', 'cron-workflows', 'experiments'] as const)
+    for (const kind of ['pipeline-versions', 'cron-workflows', 'experiments'] as const)
       expect((await listResources('team', kind)).map((resource) => resource.metadata.name)).toEqual(
         ['first', 'second'],
       );
@@ -175,9 +175,15 @@ describe('native resource adapter for the stock UI', () => {
         response({ items: [{ metadata: { name: 'template', uid: 'uid' }, spec: {} }] }),
       ),
     );
-    expect(await listResources('team', 'workflow-templates')).toEqual([
-      expect.objectContaining({ apiVersion: 'argoproj.io/v1alpha1', kind: 'WorkflowTemplate' }),
+    expect(await listResources('team', 'pipeline-versions')).toEqual([
+      expect.objectContaining({
+        apiVersion: 'pipelines.kubeflow.org/v1alpha1',
+        kind: 'PipelineVersion',
+      }),
     ]);
+    expect(vi.mocked(fetch).mock.calls.at(-1)?.[0]).toContain(
+      '/kubernetes/apis/pipelines.kubeflow.org/v1alpha1/namespaces/team/pipelineversions?',
+    );
     expect(await listResources('team', 'cron-workflows')).toEqual([
       expect.objectContaining({ apiVersion: 'argoproj.io/v1alpha1', kind: 'CronWorkflow' }),
     ]);
@@ -233,31 +239,38 @@ describe('native resource adapter for the stock UI', () => {
     );
     await expect(getUiRun('team', 'live-uid')).rejects.toThrow('name was reused');
   });
-  it('updates archive state with the existing ConfigMap UID and resourceVersion', async () => {
+  it('asks the API server to label a live run, naming its workflow', async () => {
     vi.stubGlobal(
       'fetch',
-      vi.fn(async () =>
-        response({
-          apiVersion: 'v1',
-          kind: 'ConfigMap',
-          metadata: { name: 'run-live-uid', uid: 'state-uid', resourceVersion: '7' },
-          data: { runId: 'live-uid', storageState: 'AVAILABLE' },
-        }),
-      ),
+      vi.fn(async () => response({}, 201)),
     );
     await archiveRun(run);
-    const [url, options] = vi.mocked(fetch).mock.calls[1];
-    expect(url).toBe('/kubernetes/api/v1/namespaces/team/configmaps/run-live-uid');
-    expect(options?.method).toBe('PUT');
-    expect(JSON.parse(String(options?.body))).toMatchObject({
-      metadata: { uid: 'state-uid', resourceVersion: '7' },
-      data: { storageState: 'ARCHIVED' },
-    });
-    expect(vi.mocked(fetch).mock.calls.some(([, options]) => options?.method === 'DELETE')).toBe(
-      false,
+    expect(fetch).toHaveBeenCalledTimes(1);
+    const [url, options] = vi.mocked(fetch).mock.calls[0];
+    expect(url).toBe(
+      '/kubernetes/apis/pipelines.kubeflow.org/v1alpha1/namespaces/team/runstoragestates',
     );
+    expect(options?.method).toBe('POST');
+    expect(JSON.parse(String(options?.body))).toEqual({
+      apiVersion: 'pipelines.kubeflow.org/v1alpha1',
+      kind: 'RunStorageState',
+      metadata: { name: 'live-uid', namespace: 'team' },
+      spec: { storageState: 'ARCHIVED', workflowName: 'same-name' },
+    });
+    // An aged-out run only exists in the archive: no workflow name to patch.
+    await restoreRun({ ...run, archived: true });
+    expect(JSON.parse(String(vi.mocked(fetch).mock.calls[1][1]?.body)).spec).toEqual({
+      storageState: 'AVAILABLE',
+    });
+    // A run already in the requested state needs no request.
+    vi.mocked(fetch).mockClear();
+    await archiveRun({
+      ...run,
+      metadata: { ...run.metadata, labels: { 'pipelines.kubeflow.org/storage-state': 'ARCHIVED' } },
+    });
+    expect(fetch).not.toHaveBeenCalled();
   });
-  it.each([403, 500])('does not write archive state when reading it returns %s', async (status) => {
+  it.each([403, 500])('reports a refused storage-state request (%s)', async (status) => {
     vi.stubGlobal(
       'fetch',
       vi.fn(async () => response({}, status)),
@@ -272,34 +285,17 @@ describe('native resource adapter for the stock UI', () => {
     );
     expect(fetch).not.toHaveBeenCalled();
   });
-  it('archives experiment children before hiding the experiment, and does not restore them', async () => {
+  it('suspends schedules before hiding the experiment and touches no run', async () => {
     const experiment = {
-      apiVersion: 'v1',
-      kind: 'ConfigMap',
+      apiVersion: 'pipelines.kubeflow.org/v1alpha1',
+      kind: 'Experiment',
       metadata: {
         name: 'experiment-map',
         uid: 'experiment-uid',
         namespace: 'team',
         resourceVersion: '3',
       },
-      data: { storageState: 'AVAILABLE' },
-    };
-    const owned = {
-      ...run,
-      metadata: {
-        ...run.metadata,
-        labels: { 'pipelines.kubeflow.org/experiment': 'experiment-uid' },
-      },
-      status: { phase: 'Running' },
-    };
-    const archived = {
-      ...owned,
-      metadata: {
-        ...owned.metadata,
-        uid: 'sql-only',
-        name: 'sql-only',
-        resourceVersion: undefined,
-      },
+      spec: { displayName: 'Archive cascade', storageState: 'AVAILABLE' },
     };
     const schedule = {
       metadata: { name: 'schedule', uid: 'schedule-uid', namespace: 'team', resourceVersion: '2' },
@@ -317,8 +313,6 @@ describe('native resource adapter for the stock UI', () => {
           writes.push({ path, body });
           return response(body);
         }
-        if (path.includes('/configmaps/run-')) return response({}, 404);
-        if (path.includes('/configmaps')) return response({ items: [] });
         if (path.includes('/cron-workflows/'))
           return response({
             items: [
@@ -333,17 +327,7 @@ describe('native resource adapter for the stock UI', () => {
               },
             ],
           });
-        if (path.includes('/archived-workflows')) return response({ items: [archived] });
-        return response({
-          items: [
-            ...(path.startsWith('/kubernetes/') ? [] : [archived]),
-            owned,
-            { ...run, metadata: { ...run.metadata, uid: 'other-uid' } },
-            ...(writes.some(({ body }) => body.cronWorkflow)
-              ? [{ ...owned, metadata: { ...owned.metadata, uid: 'late', name: 'late' } }]
-              : []),
-          ],
-        });
+        throw new Error(`Unexpected request ${path}: runs are not read or written`);
       }),
     );
     await setExperimentStorage('team', experiment, 'ARCHIVED');
@@ -356,22 +340,19 @@ describe('native resource adapter for the stock UI', () => {
         },
       },
     });
-    expect(
-      writes
-        .filter(({ body }) => body.data?.runId)
-        .map(({ body }) => body.data.runId)
-        .sort(),
-    ).toEqual(['late', 'live-uid', 'sql-only']);
+    // The runs derive their state from the experiment; one write hides them all.
+    expect(writes).toHaveLength(2);
     expect(writes.at(-1)).toMatchObject({
+      path: '/kubernetes/apis/pipelines.kubeflow.org/v1alpha1/namespaces/team/experiments/experiment-map',
       body: {
         metadata: { uid: 'experiment-uid', resourceVersion: '3' },
-        data: { storageState: 'ARCHIVED' },
+        spec: { displayName: 'Archive cascade', storageState: 'ARCHIVED' },
       },
     });
     const count = writes.length;
     await setExperimentStorage('team', experiment, 'AVAILABLE');
     expect(writes).toHaveLength(count + 1);
-    expect(writes.at(-1)?.body.data.storageState).toBe('AVAILABLE');
+    expect(writes.at(-1)?.body.spec.storageState).toBe('AVAILABLE');
     expect(
       vi
         .mocked(fetch)
@@ -380,26 +361,19 @@ describe('native resource adapter for the stock UI', () => {
         ),
     ).toBe(false);
   });
-  it.each(['listing', 'schedule', 'run-state'])(
+  it.each(['listing', 'schedule'])(
     'does not publish experiment archival after a %s failure',
     async (phase) => {
       const experiment = {
-        apiVersion: 'v1',
-        kind: 'ConfigMap',
+        apiVersion: 'pipelines.kubeflow.org/v1alpha1',
+        kind: 'Experiment',
         metadata: {
           name: 'experiment-map',
           uid: 'experiment-uid',
           namespace: 'team',
           resourceVersion: '1',
         },
-        data: { storageState: 'AVAILABLE' },
-      };
-      const owned = {
-        ...run,
-        metadata: {
-          ...run.metadata,
-          labels: { 'pipelines.kubeflow.org/experiment': 'experiment-uid' },
-        },
+        spec: { storageState: 'AVAILABLE' },
       };
       const schedule = {
         metadata: {
@@ -417,15 +391,12 @@ describe('native resource adapter for the stock UI', () => {
         vi.fn(async (path: string, options?: RequestInit) => {
           const method = options?.method || 'GET';
           if (
-            (phase === 'listing' && path.includes('/api/v1/workflows/')) ||
-            (phase === 'schedule' && method === 'PUT' && path.includes('/cron-workflows/')) ||
-            (phase === 'run-state' && method === 'POST' && path.endsWith('/configmaps'))
+            (phase === 'listing' && method === 'GET' && path.includes('/cron-workflows/')) ||
+            (phase === 'schedule' && method === 'PUT' && path.includes('/cron-workflows/'))
           )
             return response({}, 403);
           if (method !== 'GET') return response({});
           if (path.includes('/cron-workflows/')) return response({ items: [schedule] });
-          if (path.includes('/configmaps/run-')) return response({}, 404);
-          if (path.includes('/api/v1/workflows/')) return response({ items: [owned] });
           return response({ items: [] });
         }),
       );
@@ -454,7 +425,7 @@ describe('native resource adapter for the stock UI', () => {
           items: [
             {
               metadata: { name: 'experiment-map', uid: 'experiment-uid' },
-              data: { storageState: 'ARCHIVED' },
+              spec: { storageState: 'ARCHIVED' },
             },
           ],
         }),

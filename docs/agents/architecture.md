@@ -7,9 +7,24 @@ interfaces and local execution are excluded. The earlier bounded prototype is
 not the acceptance standard for this work.
 
 `GraphComponent` captures DSL tasks, groups and channels. The native compiler
-lowers those objects to WorkflowTemplates, Workflows and CronWorkflows. Argo owns
-execution, status, transfer, cache and archive; the Python bridge runs inside each
-component container. The static UI/proxy has no application database or backend.
+lowers those objects to a WorkflowSpec, written as a WorkflowTemplate, Workflow or
+CronWorkflow document (the package format). Argo owns execution, status, transfer,
+cache and archive; the Python bridge runs inside each component container. The
+static UI/proxy has no application database or backend.
+
+Experiments, pipelines and pipeline versions are Kubernetes resources of the
+aggregated API group `pipelines.kubeflow.org/v1alpha1`, served by
+`samples/argo-native/apiserver/` (stdlib HTTP over DB-API: SQLite in tests,
+PostgreSQL or MySQL in clusters, two tables beside Argo's archive) and registered
+through an APIService. The kube-apiserver authenticates and authorizes with RBAC
+and proxies over mTLS; the server checks the front-proxy client certificate and
+stores objects. A `PipelineVersion.spec` is the compiled WorkflowSpec; runs and
+CronWorkflows carry it inline, so no WorkflowTemplate object exists in a cluster
+and etcd holds only live workflows, schedules and small ConfigMaps. A run's storage
+state is the `pipelines.kubeflow.org/storage-state` label on its workflow, derived
+as archived when its experiment is; a single run's label is written by the same
+server (`RunStorageState`), which patches a live workflow and rewrites Argo's
+archived row and labels table, the only writes it makes to Argo's tables.
 
 The two protobuf bindings in `kfp.pipeline_spec` and `kfp.kubernetes` remain shared
 authoring/configuration schemas. Component files are WorkflowTemplates:
@@ -40,8 +55,8 @@ annotation into `KFP_PLUGINS` env plus every plugin's credential env for every
 pod; and the bridge dispatches task start and end. A new plugin is a `Handler`
 subclass registered there with a `Submitter` twin in the client and the UI.
 
-The browser reads Kubernetes ConfigMaps for experiments and Argo resources for
-versions, runs and schedules. Argo Server provides hydrated/offloaded status and
+The browser reads the aggregated API for experiments, pipelines and versions and
+Argo resources for runs and schedules. Argo Server provides hydrated/offloaded status and
 archive/artifact access. UID is run identity. Cache metadata retains the original
 producer. Tokens stay in memory and namespace roles enforce permissions. In
 multi-user mode the proxy authorizes the gateway-named user per request with a

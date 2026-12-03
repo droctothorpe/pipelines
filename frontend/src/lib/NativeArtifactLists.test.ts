@@ -5,8 +5,8 @@ import { submitRun, type NativeResource } from './ArgoResources';
 import { createSchedule } from './NativeScheduling';
 
 const version: NativeResource = {
-  apiVersion: 'argoproj.io/v1alpha1',
-  kind: 'WorkflowTemplate',
+  apiVersion: 'pipelines.kubeflow.org/v1alpha1',
+  kind: 'PipelineVersion',
   metadata: { name: 'list-version', uid: 'version-id' },
   spec: {
     entrypoint: 'consume',

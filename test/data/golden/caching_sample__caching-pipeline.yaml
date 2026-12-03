@@ -4,11 +4,11 @@ metadata:
   labels:
     pipelines.kubeflow.org/pipeline: caching-pipeline
     pipelines.kubeflow.org/version: 62513b815c7d
+    pipelines.kubeflow.org/storage-state: AVAILABLE
   annotations:
     pipelines.kubeflow.org/display-name: caching-pipeline
     pipelines.kubeflow.org/description: ''
     pipelines.kubeflow.org/contract: kfp-argo/v1
-    pipelines.kubeflow.org/storage-state: AVAILABLE
     pipelines.kubeflow.org/parameter-types: '{"seconds":"Float"}'
     pipelines.kubeflow.org/artifact-repository: ''
     pipelines.kubeflow.org/artifact-bucket: ''
@@ -134,8 +134,8 @@ spec:
     labels:
       pipelines.kubeflow.org/pipeline: caching-pipeline
       pipelines.kubeflow.org/version: 62513b815c7d
-    annotations:
       pipelines.kubeflow.org/storage-state: AVAILABLE
+    annotations:
       pipelines.kubeflow.org/artifact-repository: ''
       pipelines.kubeflow.org/artifact-bucket: ''
       pipelines.kubeflow.org/artifact-key-prefix: ''

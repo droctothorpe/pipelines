@@ -93,7 +93,7 @@ def test_get_run_retains_typed_tasks_and_cached_artifact_origin(compressed):
         workflow['status']['nodes'] = {}
     backend = NativeBackend(server_api.Configuration(), lambda: 'team')
     backend._workflow = Mock(return_value=(workflow, True))
-    backend._run_states = Mock(return_value={})
+    backend._archived_experiments = Mock(return_value=set())
     client = object.__new__(kfp.Client)
     client._run_api = backend
     run = client.get_run('run-id')
@@ -372,7 +372,7 @@ def test_task_fields_derived_from_argo_status_match_stock_semantics():
     }
     backend = NativeBackend(server_api.Configuration(), lambda: 'team')
     backend._workflow = Mock(return_value=(workflow, True))
-    backend._run_states = Mock(return_value={})
+    backend._archived_experiments = Mock(return_value=set())
     backend._pod_uids = Mock(return_value={'wf-print-1': 'pod-uid-1'})
     client = object.__new__(kfp.Client)
     client._run_api = backend

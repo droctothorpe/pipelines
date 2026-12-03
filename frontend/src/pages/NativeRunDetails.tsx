@@ -231,7 +231,10 @@ export default function NativeRunDetails() {
                   ['Duration', runDuration(run)],
                   ['Namespace', namespace],
                   ['Workflow', run.metadata.name],
-                  ['Pipeline Version', run.spec.workflowTemplateRef?.name || '-'],
+                  [
+                    'Pipeline Version',
+                    run.metadata.labels?.['pipelines.kubeflow.org/version-id'] || '-',
+                  ],
                   // Stock stored plugins_output on the run; a plugin's link is its useful entry.
                   ...Object.entries(pluginsOutput(run) || {}).map(
                     ([name, output]) =>

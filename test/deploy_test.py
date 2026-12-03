@@ -116,6 +116,106 @@ def test_isolated_client_auth_and_persistent_services():
     )
 
 
+def test_aggregated_api_is_registered_with_the_cluster():
+    """Experiments, pipelines and versions live in SQL behind an APIService:
+
+    the kube-apiserver authenticates and authorizes, then proxies over
+    TLS it verifies with the bundle the deployment generated.
+    """
+    import base64
+
+    module = load_deployment()
+    result = module.resources([], 'isolated', 'ui:test', api_image='api:test')
+    by_kind = {}
+    for item in result:
+        by_kind.setdefault(item['kind'], {})[item['metadata']['name']] = item
+    service = by_kind['APIService']['v1alpha1.pipelines.kubeflow.org']
+    assert 'namespace' not in service['metadata']
+    assert service['spec']['service'] == {
+        'name': 'kfp-apiserver',
+        'namespace': 'isolated',
+        'port': 443,
+    }
+    assert service['spec']['group'] == 'pipelines.kubeflow.org'
+    secret = by_kind['Secret']['kfp-apiserver-tls']
+    ca = base64.b64decode(service['spec']['caBundle']).decode()
+    assert ca == secret['stringData']['ca.crt']
+    assert ca.startswith('-----BEGIN CERTIFICATE-----')
+    assert secret['stringData']['tls.key'].startswith('-----BEGIN PRIVATE KEY')
+    deployment = by_kind['Deployment']['kfp-apiserver']
+    pod = deployment['spec']['template']['spec']
+    assert pod['serviceAccountName'] == 'kfp-apiserver'
+    container = pod['containers'][0]
+    assert container['image'] == 'api:test'
+    env = {entry['name']: entry for entry in container['env']}
+    assert env['KFP_DB_URL']['value'] == (
+        'postgresql://$(KFP_DB_USER):$(KFP_DB_PASSWORD)@postgres:5432/postgres'
+    )
+    assert env['KFP_DB_PASSWORD']['valueFrom']['secretKeyRef'] == {
+        'name': 'argo-postgres-config',
+        'key': 'password',
+    }
+    assert env['KFP_API_CLIENT_CA_FROM_CLUSTER']['value'] == 'true'
+    assert env['KFP_API_TLS_CERT']['value'] == '/tls/tls.crt'
+    assert pod['volumes'] == [
+        {'name': 'tls', 'secret': {'secretName': 'kfp-apiserver-tls'}}
+    ]
+    # A regenerated certificate restarts the pod along with the new bundle.
+    assert deployment['spec']['template']['metadata']['annotations'][
+        'pipelines.kubeflow.org/tls-hash'
+    ]
+    assert by_kind['Service']['kfp-apiserver']['spec']['ports'] == [
+        {'name': 'https', 'port': 443, 'targetPort': 8443}
+    ]
+    # The front-proxy CA lives in kube-system; a cluster role naming that one
+    # ConfigMap reads it without a cross-namespace object in the bundle, and
+    # the same role patches live workflows for run storage state.
+    reader = by_kind['ClusterRole']['kfp-apiserver-isolated']
+    assert reader['rules'] == [
+        {
+            'apiGroups': [''],
+            'resources': ['configmaps'],
+            'resourceNames': ['extension-apiserver-authentication'],
+            'verbs': ['get'],
+        },
+        {
+            'apiGroups': ['argoproj.io'],
+            'resources': ['workflows'],
+            'verbs': ['get', 'patch'],
+        },
+    ]
+    binding = by_kind['ClusterRoleBinding']['kfp-apiserver-isolated']
+    assert binding['subjects'] == [
+        {
+            'kind': 'ServiceAccount',
+            'name': 'kfp-apiserver',
+            'namespace': 'isolated',
+        }
+    ]
+    custom = module.resources(
+        [], 'isolated', 'ui:test', api_database_url='mysql://u:p@db/kfp'
+    )
+    api = next(
+        item
+        for item in custom
+        if item['kind'] == 'Deployment'
+        and item['metadata']['name'] == 'kfp-apiserver'
+    )
+    assert {'name': 'KFP_DB_URL', 'value': 'mysql://u:p@db/kfp'} in api['spec'][
+        'template'
+    ]['spec']['containers'][0]['env']
+    # No WorkflowTemplate is created or granted anywhere.
+    assert 'WorkflowTemplate' not in {
+        k for k in by_kind if k != 'WorkflowTemplate'
+    } or set(by_kind.get('WorkflowTemplate', {})) == {'kfp-plugins'}
+    assert not any(
+        'workflowtemplates' in rule.get('resources', [])
+        for item in result
+        if item['kind'] in ('Role', 'ClusterRole')
+        for rule in item['rules']
+    )
+
+
 def test_single_user_mode_binds_proxy_and_publishes_mode():
     """Single-user mode is opt-in: the proxy gets namespace editor rights and the
     rendered nginx config advertises the mode and uses the pod's own token."""
@@ -181,14 +281,28 @@ def test_reader_cannot_mutate_and_no_cluster_admin_browser_binding():
     assert 'update' in metadata['verbs'], (
         'SDK/UI archive state requires ConfigMap updates'
     )
-    templates = next(
+    native = next(
         rule
         for rule in edit['rules']
-        if rule['resources'] == ['workflowtemplates']
+        if rule['apiGroups'] == ['pipelines.kubeflow.org']
     )
-    assert (
-        'update' not in templates['verbs'] and 'patch' not in templates['verbs']
-    )
+    assert native['resources'] == [
+        'experiments',
+        'pipelines',
+        'pipelineversions',
+    ]
+    assert set(native['verbs']) == {'create', 'update', 'patch', 'delete'}
+    assert {
+        'apiGroups': ['pipelines.kubeflow.org'],
+        'resources': ['runstoragestates'],
+        'verbs': ['create'],
+    } in edit['rules']
+    assert not any(
+        'workflowtemplates' in rule['resources']
+        for item in resources
+        if item['kind'] == 'Role'
+        for rule in item['rules']
+    ), 'pipeline versions are not WorkflowTemplates'
 
 
 def test_template_offload_grants_controller_creation_only():
@@ -325,10 +439,15 @@ def test_multi_user_mode_runs_cluster_wide_and_authorizes_per_user():
     from kfp.compiler.argo_artifacts import executor_retry_env
 
     executor = yaml.safe_load(
-        by_kind['ConfigMap']['workflow-controller-configmap']['data']['executor']
+        by_kind['ConfigMap']['workflow-controller-configmap']['data'][
+            'executor'
+        ]
     )
     assert executor['env'] == executor_retry_env()
-    assert executor['env'][0] == {'name': 'EXECUTOR_RETRY_BACKOFF_STEPS', 'value': '8'}
+    assert executor['env'][0] == {
+        'name': 'EXECUTOR_RETRY_BACKOFF_STEPS',
+        'value': '8',
+    }
     proxy = by_kind['ClusterRole']['argo-ui-proxy']
     assert {
         'apiGroups': ['authorization.k8s.io'],
@@ -392,8 +511,15 @@ def test_multi_user_gateway_serves_pipeline_prefix_from_the_ingress_only():
     route = virtual_service['spec']['http'][0]
     assert virtual_service['spec']['gateways'] == ['kubeflow/kubeflow-gateway']
     # The policy below applies through the UI pod's own sidecar.
-    ui = next(r for r in result if r['kind'] == 'Deployment' and r['metadata']['name'] == 'kfp-argo-ui')
-    assert ui['spec']['template']['metadata']['labels']['sidecar.istio.io/inject'] == 'true'
+    ui = next(
+        r
+        for r in result
+        if r['kind'] == 'Deployment' and r['metadata']['name'] == 'kfp-argo-ui'
+    )
+    assert (
+        ui['spec']['template']['metadata']['labels']['sidecar.istio.io/inject']
+        == 'true'
+    )
     assert route['match'] == [{'uri': {'prefix': '/pipeline'}}]
     assert route['route'][0]['destination'] == {
         'host': 'kfp-argo-ui.platform.svc.cluster.local',

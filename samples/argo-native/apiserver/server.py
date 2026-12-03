@@ -1,0 +1,496 @@
+# Copyright 2026 The Kubeflow Authors
+# SPDX-License-Identifier: Apache-2.0
+"""HTTP surface of the aggregated API: discovery, the resource routes, and the
+front-proxy client-certificate check that proves a request came through the
+kube-apiserver, which has already authenticated and authorized it."""
+
+import json
+import logging
+import ssl
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, unquote, urlsplit
+
+from . import storage_state, store
+from .store import API_VERSION, GROUP, RESOURCES, VERSION, ApiError
+
+log = logging.getLogger('kfp-apiserver')
+
+AGGREGATED_DISCOVERY = 'apidiscovery.k8s.io'
+
+
+def api_group():
+    version = {'groupVersion': API_VERSION, 'version': VERSION}
+    return {
+        'kind': 'APIGroup',
+        'apiVersion': 'v1',
+        'name': GROUP,
+        'versions': [version],
+        'preferredVersion': version,
+    }
+
+
+def api_resources():
+    return {
+        'kind': 'APIResourceList',
+        'apiVersion': 'v1',
+        'groupVersion': API_VERSION,
+        'resources': [
+            {
+                'name': resource.plural,
+                'singularName': resource.singular,
+                'namespaced': True,
+                'kind': resource.kind,
+                'verbs': [
+                    'create',
+                    'delete',
+                    'deletecollection',
+                    'get',
+                    'list',
+                    'patch',
+                    'update',
+                ],
+                'shortNames': list(resource.short_names),
+                'storageVersionHash': '',
+            }
+            for resource in RESOURCES.values()
+        ]
+        + [
+            {
+                'name': storage_state.RESOURCE_PLURAL,
+                'singularName': 'runstoragestate',
+                'namespaced': True,
+                'kind': storage_state.RESOURCE_KIND,
+                'verbs': ['create'],
+            }
+        ],
+    }
+
+
+def openapi_v2():
+    """Enough of a document for the aggregator to merge without complaint."""
+    definitions = {}
+    for resource in RESOURCES.values():
+        key = f'org.kubeflow.pipelines.{VERSION}.{resource.kind}'
+        definitions[key] = {
+            'type': 'object',
+            'x-kubernetes-group-version-kind': [
+                {'group': GROUP, 'version': VERSION, 'kind': resource.kind}
+            ],
+            'properties': {
+                'apiVersion': {'type': 'string'},
+                'kind': {'type': 'string'},
+                'metadata': {'type': 'object'},
+                'spec': {'type': 'object'},
+            },
+        }
+    return {
+        'swagger': '2.0',
+        'info': {'title': 'Kubeflow Pipelines native API', 'version': VERSION},
+        'paths': {},
+        'definitions': definitions,
+    }
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = 'kfp-apiserver'
+    protocol_version = 'HTTP/1.1'
+
+    # -- plumbing
+
+    def log_message(self, format, *args):
+        log.info(
+            '%s %s %s user=%s',
+            self.command,
+            self.path,
+            args[1] if len(args) > 1 else '',
+            self.headers.get('X-Remote-User', '-'),
+        )
+
+    def send_json(self, code, body):
+        data = json.dumps(body).encode()
+        self.send_response(code)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(data)))
+        self.send_header('Cache-Control', 'no-cache, private')
+        self.end_headers()
+        self.wfile.write(data)
+
+    def read_body(self):
+        length = int(self.headers.get('Content-Length') or 0)
+        raw = self.rfile.read(length) if length else b''
+        if not raw:
+            return None
+        try:
+            return json.loads(raw)
+        except ValueError as error:
+            raise ApiError(400, 'BadRequest', f'invalid JSON body: {error}')
+
+    def check_client(self):
+        """The TLS handshake already required a certificate signed by the
+        aggregator's front-proxy CA; the common name must also be one the
+        cluster allows to assert identities."""
+        allowed = self.server.allowed_names
+        if not allowed:
+            return
+        certificate = self.connection.getpeercert() or {}
+        names = {
+            value
+            for entry in certificate.get('subject', ())
+            for key, value in entry
+            if key == 'commonName'
+        }
+        if not names & set(allowed):
+            raise ApiError(
+                401,
+                'Unauthorized',
+                f'client certificate {sorted(names)} is not an allowed '
+                f'front-proxy name {sorted(allowed)}',
+            )
+
+    # -- verbs
+
+    def do_GET(self):
+        self.dispatch('GET')
+
+    def do_POST(self):
+        self.dispatch('POST')
+
+    def do_PUT(self):
+        self.dispatch('PUT')
+
+    def do_PATCH(self):
+        self.dispatch('PATCH')
+
+    def do_DELETE(self):
+        self.dispatch('DELETE')
+
+    def dispatch(self, method):
+        try:
+            if self.server.verify_client:
+                self.check_client()
+            code, body = self.route(method)
+            self.send_json(code, body)
+        except ApiError as error:
+            self.send_json(error.code, error.status())
+        except Exception:  # pragma: no cover - defensive
+            log.exception('request failed')
+            self.send_json(
+                500,
+                ApiError(500, 'InternalError', 'internal error').status(),
+            )
+
+    def route(self, method):
+        url = urlsplit(self.path)
+        query = {k: v[-1] for k, v in parse_qs(url.query).items()}
+        segments = [unquote(s) for s in url.path.split('/') if s]
+        if method == 'GET' and segments in (['healthz'], ['readyz'], ['livez']):
+            return 200, {'status': 'ok'}
+        if method == 'GET' and segments == ['openapi', 'v2']:
+            return 200, openapi_v2()
+        if method == 'GET' and segments == ['apis']:
+            if AGGREGATED_DISCOVERY in self.headers.get('Accept', ''):
+                # Legacy discovery serves this group; the aggregator falls back.
+                raise ApiError(406, 'NotAcceptable', 'aggregated discovery')
+            return 200, {
+                'kind': 'APIGroupList',
+                'apiVersion': 'v1',
+                'groups': [api_group()],
+            }
+        if method == 'GET' and segments == ['apis', GROUP]:
+            return 200, api_group()
+        if method == 'GET' and segments == ['apis', GROUP, VERSION]:
+            return 200, api_resources()
+        if segments[:3] != ['apis', GROUP, VERSION]:
+            raise ApiError(
+                404, 'NotFound', f'the path {url.path} is not served'
+            )
+        rest = segments[3:]
+        namespace = None
+        if rest[:1] == ['namespaces'] and len(rest) >= 3:
+            namespace = rest[1]
+            rest = rest[2:]
+        if (
+            not rest
+            or (
+                rest[0] not in RESOURCES
+                and rest[0] != storage_state.RESOURCE_PLURAL
+            )
+            or len(rest) > 2
+        ):
+            raise ApiError(
+                404,
+                'NotFound',
+                f'the server could not find the requested resource at {url.path}',
+            )
+        if rest[0] == storage_state.RESOURCE_PLURAL:
+            if method != 'POST' or len(rest) != 1 or namespace is None:
+                raise ApiError(
+                    405,
+                    'MethodNotAllowed',
+                    f'{storage_state.RESOURCE_PLURAL} only accept create in a namespace',
+                )
+            if self.server.storage_states is None:
+                raise ApiError(
+                    501,
+                    'NotImplemented',
+                    'run storage state is not configured on this server',
+                )
+            body = self.read_body()
+            if body is None:
+                raise ApiError(400, 'BadRequest', 'a request body is required')
+            return 201, self.server.storage_states.apply(namespace, body)
+        resource = RESOURCES[rest[0]]
+        name = rest[1] if len(rest) == 2 else None
+        if query.get('watch') == 'true' or query.get('watch') == '1':
+            raise ApiError(
+                400,
+                'BadRequest',
+                'watch is not supported by the native pipelines API; list '
+                'and poll instead',
+            )
+        if method == 'GET':
+            if name is None:
+                return 200, self.server.store.list(
+                    resource,
+                    namespace,
+                    query.get('labelSelector', ''),
+                    query.get('fieldSelector', ''),
+                    int(query.get('limit') or 0),
+                    query.get('continue', ''),
+                )
+            return 200, self.server.store.get(resource, namespace, name)
+        if namespace is None:
+            raise ApiError(
+                405,
+                'MethodNotAllowed',
+                f'{resource.plural} are namespaced; address a namespace',
+            )
+        if method == 'POST' and name is None:
+            body = self.read_body()
+            if body is None:
+                raise ApiError(400, 'BadRequest', 'a request body is required')
+            return 201, self.server.store.create(resource, namespace, body)
+        if method == 'PUT' and name is not None:
+            body = self.read_body()
+            if body is None:
+                raise ApiError(400, 'BadRequest', 'a request body is required')
+            return 200, self.server.store.update(
+                resource, namespace, name, body
+            )
+        if method == 'PATCH' and name is not None:
+            body = self.read_body()
+            if body is None:
+                raise ApiError(400, 'BadRequest', 'a patch body is required')
+            return 200, self.server.store.patch(
+                resource,
+                namespace,
+                name,
+                body,
+                self.headers.get('Content-Type', ''),
+            )
+        if method == 'DELETE':
+            options = self.read_body() or {}
+            preconditions = options.get('preconditions') or {}
+            if name is not None:
+                deleted = self.server.store.delete(
+                    resource, namespace, name, preconditions
+                )
+                return 200, {
+                    'kind': 'Status',
+                    'apiVersion': 'v1',
+                    'metadata': {},
+                    'status': 'Success',
+                    'details': {
+                        'name': name,
+                        'group': GROUP,
+                        'kind': resource.plural,
+                        'uid': deleted['metadata']['uid'],
+                    },
+                }
+            listed = self.server.store.list(
+                resource,
+                namespace,
+                query.get('labelSelector', ''),
+                query.get('fieldSelector', ''),
+            )
+            for item in listed['items']:
+                self.server.store.delete(
+                    resource, namespace, item['metadata']['name']
+                )
+            return 200, listed
+        raise ApiError(
+            405, 'MethodNotAllowed', f'{method} is not allowed on {url.path}'
+        )
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(
+        self,
+        address,
+        object_store,
+        allowed_names=(),
+        verify_client=False,
+        storage_states=None,
+    ):
+        super().__init__(address, Handler)
+        self.store = object_store
+        self.allowed_names = tuple(allowed_names)
+        self.verify_client = verify_client
+        self.storage_states = storage_states
+
+
+def serve(
+    object_store,
+    port=8443,
+    certificate=None,
+    key=None,
+    client_ca=None,
+    allowed_names=(),
+    host='',
+    storage_states=None,
+):
+    """Serve over mTLS when a certificate and the front-proxy CA are given;
+    plain HTTP (local tests and development) otherwise."""
+    server = Server(
+        (host, port),
+        object_store,
+        allowed_names,
+        verify_client=bool(client_ca),
+        storage_states=storage_states,
+    )
+    if certificate:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context.load_cert_chain(certificate, key)
+        if client_ca:
+            context.verify_mode = ssl.CERT_REQUIRED
+            context.load_verify_locations(client_ca)
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+    log.info(
+        'serving %s on port %s (%s)',
+        API_VERSION,
+        server.server_address[1],
+        'mTLS' if client_ca else 'TLS' if certificate else 'plain HTTP',
+    )
+    return server
+
+
+def serve_in_thread(object_store, port=0, storage_states=None):
+    """A plain-HTTP server on a loopback port for tests."""
+    server = serve(
+        object_store, port=port, host='127.0.0.1', storage_states=storage_states
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server
+
+
+def cluster_front_proxy_config(directory):
+    """The aggregator's front-proxy CA and allowed names, from the ``extension-
+    apiserver-authentication`` ConfigMap every cluster publishes in kube-
+    system, read with the pod's own service account."""
+    import os
+    import urllib.request
+
+    root = '/var/run/secrets/kubernetes.io/serviceaccount'
+    with open(f'{root}/token') as handle:
+        token = handle.read().strip()
+    host = os.environ.get('KUBERNETES_SERVICE_HOST', 'kubernetes.default.svc')
+    port = os.environ.get('KUBERNETES_SERVICE_PORT', '443')
+    context = ssl.create_default_context(cafile=f'{root}/ca.crt')
+    request = urllib.request.Request(
+        f'https://{host}:{port}/api/v1/namespaces/kube-system/configmaps/'
+        'extension-apiserver-authentication',
+        headers={'Authorization': f'Bearer {token}'},
+    )
+    with urllib.request.urlopen(request, context=context, timeout=30) as reply:
+        data = json.load(reply).get('data', {})
+    ca = data.get('requestheader-client-ca-file', '')
+    if not ca:
+        raise RuntimeError(
+            'extension-apiserver-authentication has no requestheader-client-ca-file;'
+            ' the cluster has no aggregation layer configured'
+        )
+    path = os.path.join(directory, 'front-proxy-ca.crt')
+    with open(path, 'w') as handle:
+        handle.write(ca)
+    names = json.loads(data.get('requestheader-allowed-names') or '[]')
+    return path, names
+
+
+def main(argv=None):
+    import argparse
+    import os
+    import tempfile
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        '--database-url',
+        default=os.environ.get('KFP_DB_URL', 'sqlite:///kfp.db'),
+        help='sqlite:///path, postgresql://user:pass@host/db or '
+        'mysql://user:pass@host/db (env KFP_DB_URL)',
+    )
+    parser.add_argument('--port', type=int, default=8443)
+    parser.add_argument(
+        '--tls-cert', default=os.environ.get('KFP_API_TLS_CERT')
+    )
+    parser.add_argument('--tls-key', default=os.environ.get('KFP_API_TLS_KEY'))
+    parser.add_argument(
+        '--client-ca',
+        default=os.environ.get('KFP_API_CLIENT_CA'),
+        help='the aggregator front-proxy CA bundle; requests must present a '
+        'certificate it signed',
+    )
+    parser.add_argument(
+        '--allowed-names',
+        default=os.environ.get('KFP_API_ALLOWED_NAMES', ''),
+        help='comma-separated client certificate common names accepted '
+        '(empty accepts any certificate the CA signed)',
+    )
+    parser.add_argument(
+        '--archive-cluster-name',
+        default=os.environ.get('KFP_ARCHIVE_CLUSTER_NAME', 'default'),
+        help="Argo's archive clusterName whose rows carry run storage state "
+        '(empty disables run storage-state writes)',
+    )
+    parser.add_argument(
+        '--client-ca-from-cluster',
+        action='store_true',
+        default=os.environ.get('KFP_API_CLIENT_CA_FROM_CLUSTER') == 'true',
+        help='read the front-proxy CA and allowed names from kube-system',
+    )
+    args = parser.parse_args(argv)
+    logging.basicConfig(level=logging.INFO, stream=sys.stdout)
+    client_ca = args.client_ca
+    allowed = [name for name in args.allowed_names.split(',') if name]
+    if args.client_ca_from_cluster:
+        client_ca, allowed = cluster_front_proxy_config(tempfile.mkdtemp())
+        log.info('front-proxy allowed names: %s', allowed)
+    object_store = store.Store(args.database_url)
+    states = None
+    if args.archive_cluster_name:
+        states = storage_state.StorageStates(
+            storage_state.ArchiveRows(
+                object_store.database, args.archive_cluster_name
+            ),
+            storage_state.LiveWorkflows(),
+        )
+    server = serve(
+        object_store,
+        args.port,
+        args.tls_cert,
+        args.tls_key,
+        client_ca,
+        allowed,
+        storage_states=states,
+    )
+    server.serve_forever()
+
+
+if __name__ == '__main__':
+    main()

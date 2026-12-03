@@ -4,11 +4,11 @@ metadata:
   labels:
     pipelines.kubeflow.org/pipeline: multiple-outputs-pipeline
     pipelines.kubeflow.org/version: 305604b1ed5b
+    pipelines.kubeflow.org/storage-state: AVAILABLE
   annotations:
     pipelines.kubeflow.org/display-name: multiple-outputs-pipeline
     pipelines.kubeflow.org/description: Sample pipeline to showcase multiple outputs
     pipelines.kubeflow.org/contract: kfp-argo/v1
-    pipelines.kubeflow.org/storage-state: AVAILABLE
     pipelines.kubeflow.org/parameter-types: '{"a":"Float","b":"Float","c":"Float"}'
     pipelines.kubeflow.org/artifact-repository: ''
     pipelines.kubeflow.org/artifact-bucket: ''
@@ -339,8 +339,8 @@ spec:
     labels:
       pipelines.kubeflow.org/pipeline: multiple-outputs-pipeline
       pipelines.kubeflow.org/version: 305604b1ed5b
-    annotations:
       pipelines.kubeflow.org/storage-state: AVAILABLE
+    annotations:
       pipelines.kubeflow.org/artifact-repository: ''
       pipelines.kubeflow.org/artifact-bucket: ''
       pipelines.kubeflow.org/artifact-key-prefix: ''

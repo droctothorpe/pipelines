@@ -97,7 +97,7 @@ def test_client_loads_kubeconfig_endpoint_and_respects_explicit_token(
     request = recorded[-1]
     assert (
         request['url']
-        == 'https://kube.invalid/api/v1/namespaces/team/configmaps'
+        == 'https://kube.invalid/apis/pipelines.kubeflow.org/v1alpha1/namespaces/team/experiments'
     )
     assert request['verify'] == '/kube/ca.crt'
     if token:
@@ -132,7 +132,7 @@ def test_incluster_service_account_refresh_is_preserved(monkeypatch, tmp_path):
     client.list_experiments(namespace='team')
     assert (
         recorded[-1]['url']
-        == 'https://kubernetes.default.svc/api/v1/namespaces/team/configmaps'
+        == 'https://kubernetes.default.svc/apis/pipelines.kubeflow.org/v1alpha1/namespaces/team/experiments'
     )
     assert recorded[-1]['headers']['Authorization'] == 'Bearer rotated'
     assert recorded[-1]['verify'] == '/mounted/ca.crt'

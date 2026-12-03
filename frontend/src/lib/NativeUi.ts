@@ -11,7 +11,13 @@ import {
   type ArgoWorkflow,
   type ArgoNode,
 } from './Argo';
-import { listResources, setScheduleSuspended, type NativeResource } from './ArgoResources';
+import {
+  listResources,
+  nativeResourcePath,
+  setScheduleSuspended,
+  NATIVE_API_VERSION,
+  type NativeResource,
+} from './ArgoResources';
 import { V2RuntimeState } from './NativeViewTypes';
 
 export const PIPELINE = 'pipelines.kubeflow.org/pipeline';
@@ -29,17 +35,21 @@ export const isRunArchived = (run: UiRun) =>
   (run.storageState || (run.live ? 'AVAILABLE' : 'ARCHIVED')) === 'ARCHIVED';
 export const displayName = (resource: {
   metadata: { name: string; annotations?: Record<string, string> };
-  data?: Record<string, string>;
+  spec?: Record<string, any>;
 }) =>
-  resource.data?.displayName ||
+  (typeof resource.spec?.displayName === 'string' && resource.spec.displayName) ||
   resource.metadata.annotations?.[DISPLAY_NAME] ||
   resource.metadata.name;
 export const description = (resource: NativeResource) =>
-  resource.data?.description || resource.metadata.annotations?.[DESCRIPTION] || '';
+  (typeof resource.spec?.description === 'string' && resource.spec.description) ||
+  resource.metadata.annotations?.[DESCRIPTION] ||
+  '';
 export const pipelineId = (resource: NativeResource) =>
-  resource.kind === 'ConfigMap'
+  resource.kind === 'Pipeline'
     ? resourceId(resource)
     : resource.metadata.labels?.[PIPELINE] || resource.metadata.name;
+export const isExperimentArchived = (experiment?: NativeResource) =>
+  experiment?.spec?.storageState === 'ARCHIVED';
 export const runHref = (run: ArgoWorkflow) => `/runs/details/${enc(run.metadata.uid)}`;
 export const pipelineHref = (version: NativeResource) =>
   `/pipelines/details/${enc(pipelineId(version))}/version/${enc(resourceId(version))}`;
@@ -61,7 +71,7 @@ export function runState(run: ArgoWorkflow): V2RuntimeState {
 }
 
 export async function listUiRuns(namespace: string, signal?: AbortSignal): Promise<UiRun[]> {
-  const [liveMetadata, summaries, states] = await Promise.all([
+  const [liveMetadata, summaries, experiments] = await Promise.all([
     collection<Pick<ArgoWorkflow, 'metadata'>>(
       `/kubernetes/apis/argoproj.io/v1alpha1/namespaces/${enc(namespace)}/workflows`,
       new URLSearchParams({ labelSelector: PIPELINE, limit: '100' }),
@@ -80,7 +90,6 @@ export async function listUiRuns(namespace: string, signal?: AbortSignal): Promi
           'metadata',
           'items.metadata',
           'items.spec.shutdown',
-          'items.spec.workflowTemplateRef',
           'items.status.phase',
           'items.status.startedAt',
           'items.status.finishedAt',
@@ -90,7 +99,7 @@ export async function listUiRuns(namespace: string, signal?: AbortSignal): Promi
       'listOptions.continue',
       signal,
     ),
-    listResources(namespace, 'run-state', signal),
+    listResources(namespace, 'experiments', signal),
   ]);
   const liveIndex = new Map(liveMetadata.map((run) => [run.metadata.uid, run.metadata]));
   const runs = new Map<string, ArgoWorkflow>();
@@ -103,10 +112,12 @@ export async function listUiRuns(namespace: string, signal?: AbortSignal): Promi
   }
   for (const metadata of liveIndex.values())
     if (!runs.has(metadata.uid)) runs.set(metadata.uid, { metadata, spec: {} });
-  const storage = new Map(
-    states
-      .filter((state) => state.data?.runId)
-      .map((state) => [state.data!.runId, state.data!.storageState]),
+  // A run is archived when its own label says so or its experiment is: the
+  // experiment cascade writes nothing to the runs, however many there are.
+  const archivedExperiments = new Set(
+    experiments
+      .filter(isExperimentArchived)
+      .flatMap((experiment) => [experiment.metadata.uid, experiment.metadata.name]),
   );
   return [...runs.values()].map((summary) => {
     const metadata = liveIndex.get(summary.metadata.uid) || summary.metadata;
@@ -117,12 +128,9 @@ export async function listUiRuns(namespace: string, signal?: AbortSignal): Promi
       spec: summary.spec || {},
       live,
       archived: !live,
-      storageState:
-        storage.get(metadata.uid) ||
-        metadata.annotations?.[STORAGE_STATE] ||
-        (metadata.annotations?.['pipelines.kubeflow.org/parameters'] || live
-          ? 'AVAILABLE'
-          : 'ARCHIVED'),
+      storageState: archivedExperiments.has(metadata.labels?.[EXPERIMENT] || '')
+        ? 'ARCHIVED'
+        : metadata.labels?.[STORAGE_STATE] || metadata.annotations?.[STORAGE_STATE] || 'AVAILABLE',
     };
   });
 }
@@ -140,38 +148,26 @@ export async function getUiRun(
     storageState: run.storageState,
   };
 }
-async function setRunStorage(run: ArgoWorkflow, storageState: string) {
-  const root = `/kubernetes/api/v1/namespaces/${enc(run.metadata.namespace)}/configmaps`;
-  const name = `run-${run.metadata.uid}`;
-  let record: NativeResource | undefined;
-  try {
-    record = await (await argoRequest(`${root}/${enc(name)}`)).json();
-  } catch (error) {
-    if (!(error instanceof ArgoRequestError) || error.status !== 404) throw error;
-  }
-  if (record) {
-    if (record.data?.runId !== run.metadata.uid)
-      throw new Error('Run-state identity does not match.');
-    if (record.data.storageState === storageState) return;
-    await argoRequest(`${root}/${enc(name)}`, undefined, {
-      method: 'PUT',
-      body: JSON.stringify({ ...record, data: { ...record.data, storageState } }),
-    });
-  } else {
-    await argoRequest(root, undefined, {
-      method: 'POST',
-      body: JSON.stringify({
-        apiVersion: 'v1',
-        kind: 'ConfigMap',
-        metadata: {
-          name,
-          namespace: run.metadata.namespace,
-          labels: { 'pipelines.kubeflow.org/resource': 'run-state' },
-        },
-        data: { runId: run.metadata.uid, storageState },
-      }),
-    });
-  }
+/**
+ * The storage-state label is written where the run lives: the native API
+ * server patches a live workflow and rewrites an archived row, since Argo
+ * Server cannot change archived workflows.
+ */
+async function setRunStorage(run: UiRun | ArgoWorkflow, storageState: string) {
+  if (run.metadata.labels?.[STORAGE_STATE] === storageState) return;
+  const live = 'live' in run ? run.live : !run.archived;
+  await argoRequest(nativeResourcePath(run.metadata.namespace, 'runstoragestates'), undefined, {
+    method: 'POST',
+    body: JSON.stringify({
+      apiVersion: NATIVE_API_VERSION,
+      kind: 'RunStorageState',
+      metadata: { name: run.metadata.uid, namespace: run.metadata.namespace },
+      spec: {
+        storageState,
+        ...(live ? { workflowName: run.metadata.name } : {}),
+      },
+    }),
+  });
 }
 export async function archiveRun(run: ArgoWorkflow) {
   if (!['Succeeded', 'Failed', 'Error'].includes(run.status?.phase || ''))
@@ -185,7 +181,7 @@ export async function restoreRun(run: ArgoWorkflow) {
       (resource) => resourceMatches(resource, experimentId),
     );
     if (!experiment) throw new Error('Experiment not found; cannot restore its run.');
-    if (experiment.data?.storageState === 'ARCHIVED')
+    if (isExperimentArchived(experiment))
       throw new Error('Unarchive the experiment first to allow the run to be restored.');
   }
   await setRunStorage(run, 'AVAILABLE');
@@ -202,11 +198,8 @@ export async function setExperimentStorage(
   if (storageState === 'ARCHIVED') {
     const identities = new Set([experiment.metadata.uid, experiment.metadata.name]);
     // Complete authorization/list checks before any mutation. Suspension precedes
-    // child archival, and publishing experiment state is the final step.
-    const [schedules, initialRuns] = await Promise.all([
-      listResources(namespace, 'cron-workflows'),
-      listUiRuns(namespace),
-    ]);
+    // publishing the experiment state, which is the final step.
+    const schedules = await listResources(namespace, 'cron-workflows');
     const associatedSchedules = schedules.filter(
       (schedule) =>
         schedule.metadata.namespace === namespace &&
@@ -222,22 +215,14 @@ export async function setExperimentStorage(
         if (!(error instanceof ArgoRequestError) || error.status !== 404) throw error;
       }
     }
-    // Re-list after suspension to include runs created while those requests ran.
-    const runs = associatedSchedules.length ? await listUiRuns(namespace) : initialRuns;
-    for (const run of runs) {
-      if (
-        run.metadata.namespace === namespace &&
-        identities.has(run.metadata.labels?.[EXPERIMENT] || '')
-      )
-        await setRunStorage(run, 'ARCHIVED');
-    }
   }
+  // The runs are not touched: their storage state derives from the experiment's.
   await argoRequest(
-    `/kubernetes/api/v1/namespaces/${enc(namespace)}/configmaps/${enc(experiment.metadata.name)}`,
+    nativeResourcePath(namespace, 'experiments', experiment.metadata.name),
     undefined,
     {
       method: 'PUT',
-      body: JSON.stringify({ ...experiment, data: { ...experiment.data, storageState } }),
+      body: JSON.stringify({ ...experiment, spec: { ...experiment.spec, storageState } }),
     },
   );
 }
@@ -270,37 +255,22 @@ export async function deleteArchivedRun(run: ArgoWorkflow) {
   } catch (error) {
     if (!(error instanceof ArgoRequestError) || error.status !== 404) throw error;
   }
-  const statePath = `/kubernetes/api/v1/namespaces/${enc(run.metadata.namespace)}/configmaps/${enc(`run-${run.metadata.uid}`)}`;
-  try {
-    const state: NativeResource = await (await argoRequest(statePath)).json();
-    if (state.data?.runId !== run.metadata.uid || !state.metadata.uid)
-      throw new Error('Run-state identity does not match.');
-    await argoRequest(statePath, undefined, {
-      method: 'DELETE',
-      body: JSON.stringify({
-        apiVersion: 'v1',
-        kind: 'DeleteOptions',
-        preconditions: { uid: state.metadata.uid },
-      }),
-    });
-  } catch (error) {
-    if (!(error instanceof ArgoRequestError) || error.status !== 404) throw error;
-  }
 }
 export async function deleteNativeResource(namespace: string, resource: NativeResource) {
   if (!resource.metadata.uid)
     throw new Error('Refresh before deleting this resource; its UID is missing.');
-  const plural =
-    resource.kind === 'WorkflowTemplate'
-      ? 'workflowtemplates'
-      : resource.kind === 'CronWorkflow'
-        ? 'cronworkflows'
-        : undefined;
-  if (!plural && resource.kind !== 'ConfigMap') throw new Error('Unsupported resource kind.');
-  const path =
-    resource.kind === 'ConfigMap'
+  const native = {
+    Experiment: 'experiments',
+    Pipeline: 'pipelines',
+    PipelineVersion: 'pipelineversions',
+  }[resource.kind];
+  if (!native && resource.kind !== 'CronWorkflow' && resource.kind !== 'ConfigMap')
+    throw new Error('Unsupported resource kind.');
+  const path = native
+    ? nativeResourcePath(namespace, native, resource.metadata.name)
+    : resource.kind === 'ConfigMap'
       ? `/kubernetes/api/v1/namespaces/${enc(namespace)}/configmaps/${enc(resource.metadata.name)}`
-      : `/kubernetes/apis/argoproj.io/v1alpha1/namespaces/${enc(namespace)}/${plural}/${enc(resource.metadata.name)}`;
+      : `/kubernetes/apis/argoproj.io/v1alpha1/namespaces/${enc(namespace)}/cronworkflows/${enc(resource.metadata.name)}`;
   await argoRequest(path, undefined, {
     method: 'DELETE',
     body: JSON.stringify({
@@ -312,7 +282,7 @@ export async function deleteNativeResource(namespace: string, resource: NativeRe
   });
 }
 export async function listVersions(namespace: string, signal?: AbortSignal) {
-  return listResources(namespace, 'workflow-templates', signal);
+  return listResources(namespace, 'pipeline-versions', signal);
 }
 export async function downloadArtifact(run: ArgoWorkflow, node: ArgoNode, port: string) {
   const response = await argoRequest(argoArtifactUrl(run, node, port));

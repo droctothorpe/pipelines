@@ -29,6 +29,7 @@ import {
   enc,
   resourceMatches,
   isRunArchived,
+  isExperimentArchived,
   setExperimentStorage,
 } from 'src/lib/NativeUi';
 import { action, createAction, runColumns, runRows } from './NativePages';
@@ -83,7 +84,7 @@ export default function NativeExperimentDetails() {
   const [manager, setManager] = useState(false),
     [readMore, setReadMore] = useState(false);
   const experiment = inventory.experiments.data?.find((exp) => resourceMatches(exp, experimentId));
-  const archived = experiment?.data?.storageState === 'ARCHIVED';
+  const archived = isExperimentArchived(experiment);
   const tab = tabSelection?.experimentId === experimentId ? tabSelection.index : archived ? 1 : 0;
   const setTab = (index: number) => setTabSelection({ experimentId, index });
   const refresh = () =>
@@ -130,7 +131,7 @@ export default function NativeExperimentDetails() {
             confirm({
               title: archived ? 'Restore this experiment?' : 'Archive this experiment?',
               content: archived
-                ? 'Restore this experiment only. Its runs stay archived and recurring runs stay disabled.'
+                ? 'Restore this experiment. Its runs become visible again; recurring runs stay disabled.'
                 : 'Archive this experiment and its runs, and disable recurring runs. Active runs continue; workflows and artifacts are preserved.',
               action: async () => {
                 try {

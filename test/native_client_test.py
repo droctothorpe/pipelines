@@ -4,7 +4,10 @@
 
 import copy
 import json
-from urllib.parse import unquote, urlsplit
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from urllib.parse import unquote, urlencode, urlsplit
 from uuid import uuid4
 
 import kfp
@@ -13,6 +16,14 @@ import requests
 from kfp import dsl, server_api
 from kfp.dsl import Artifact, Input
 from kfp.server_api import ApiException
+
+sys.path.insert(
+    0, str(Path(__file__).resolve().parents[1] / 'samples' / 'argo-native')
+)
+from apiserver import server as api_server  # noqa: E402
+from apiserver import storage_state, store  # noqa: E402
+
+API = '/kubernetes/apis/pipelines.kubeflow.org/v1alpha1'
 
 
 @dsl.component
@@ -52,9 +63,69 @@ def native_store():
         'maps': {'artifact-repositories': copy.deepcopy(REPOSITORIES)},
         'workflows': {},
         'archives': {},
-        'versions': {},
         'schedules': {},
+        # The aggregated API's real store, in memory: experiments, pipelines
+        # and pipeline versions.
+        'api': store.Store('sqlite://:memory:'),
     }
+
+
+def stored(native_store, plural, namespace='team'):
+    return native_store['api'].list(store.RESOURCES[plural], namespace)['items']
+
+
+class FakeLiveWorkflows:
+    """The API server's view of live workflows, over the fake cluster."""
+
+    def __init__(self, workflows):
+        self.workflows = workflows
+
+    def get(self, namespace, name):
+        return next(
+            (
+                item
+                for item in self.workflows.values()
+                if item['metadata']['name'] == name
+            ),
+            None,
+        )
+
+    def patch_labels(self, namespace, name, labels):
+        self.get(namespace, name)['metadata'].setdefault('labels', {}).update(
+            labels
+        )
+
+
+class FakeArchiveRows:
+    def __init__(self, archives):
+        self.archives = archives
+
+    def relabel(self, namespace, uid, label, value):
+        if uid not in self.archives:
+            return False
+        self.archives[uid]['metadata'].setdefault('labels', {})[label] = value
+        return True
+
+
+def aggregated_api(native_store, method, path, params, body, content_type):
+    """Route a request the way the API server does, against the store."""
+    states = storage_state.StorageStates(
+        FakeArchiveRows(native_store['archives']),
+        FakeLiveWorkflows(native_store['workflows']),
+    )
+    query = ('?' + urlencode(params)) if params else ''
+    shim = SimpleNamespace(
+        path=path.removeprefix('/kubernetes') + query,
+        headers={'Content-Type': content_type, 'Accept': 'application/json'},
+        read_body=lambda: body,
+        server=SimpleNamespace(
+            store=native_store['api'], storage_states=states
+        ),
+    )
+    try:
+        return api_server.Handler.route(shim, method)
+    except store.ApiError as error:
+        return error.code, error.status()
 
 
 @pytest.fixture
@@ -66,7 +137,6 @@ def native_api(monkeypatch, tmp_path, native_store):
     resources = native_store['maps']
     workflows = native_store['workflows']
     archives = native_store['archives']
-    versions = native_store['versions']
     schedules = native_store['schedules']
 
     def request(session, method, url, **kwargs):
@@ -76,7 +146,16 @@ def native_api(monkeypatch, tmp_path, native_store):
         assert kwargs['headers']['Authorization'] == 'Bearer test-token'
         assert kwargs['allow_redirects'] is False
         status, body = 200, {}
-        if path == '/argo/api/v1/info':
+        if path.startswith(API + '/'):
+            status, body = aggregated_api(
+                native_store,
+                method,
+                path,
+                kwargs.get('params'),
+                kwargs.get('json'),
+                kwargs['headers'].get('Content-Type', 'application/json'),
+            )
+        elif path == '/argo/api/v1/info':
             body = {'managedNamespace': 'team'}
         elif path == '/argo/api/v1/workflows/team' and method == 'POST':
             body = kwargs['json']['workflow']
@@ -183,31 +262,6 @@ def native_api(monkeypatch, tmp_path, native_store):
             )
             assert kwargs['json']['propagationPolicy'] == 'Orphan'
             del schedules[name]
-        elif path == '/argo/api/v1/workflow-templates/team':
-            if method == 'GET':
-                body = {'items': list(versions.values())}
-            elif method == 'POST':
-                body = kwargs['json']['template']
-                body['metadata'].update(
-                    uid=str(uuid4()),
-                    namespace='team',
-                    creationTimestamp=f'2026-01-01T00:00:{len(versions):02d}Z',
-                )
-                versions[body['metadata']['name']] = body
-                status = 201
-        elif path.startswith(
-            '/kubernetes/apis/argoproj.io/v1alpha1/namespaces/team/workflowtemplates/'
-        ):
-            name = unquote(path.rsplit('/', 1)[1])
-            if name not in versions:
-                status = 404
-            elif method == 'DELETE':
-                assert (
-                    kwargs['json']['preconditions']['uid']
-                    == versions[name]['metadata']['uid']
-                )
-                assert kwargs['json']['propagationPolicy'] == 'Orphan'
-                del versions[name]
         elif path == '/kubernetes/api/v1/namespaces/team/configmaps':
             if method == 'GET':
                 selector = kwargs.get('params', {}).get('labelSelector', '')
@@ -271,7 +325,9 @@ def native_api(monkeypatch, tmp_path, native_store):
     return client, resources, requests_seen
 
 
-def test_unchanged_experiment_lifecycle_and_response_types(native_api):
+def test_unchanged_experiment_lifecycle_and_response_types(
+    native_api, native_store
+):
     client, resources, requests_seen = native_api
     experiment = client.create_experiment(
         'Training', description='User description'
@@ -285,11 +341,12 @@ def test_unchanged_experiment_lifecycle_and_response_types(native_api):
         client.create_experiment('Training').experiment_id
         == experiment.experiment_id
     )
-    # One experiment ConfigMap beside the namespace artifact repositories.
-    assert (
-        sum(1 for item in resources.values() if item['metadata'].get('labels'))
-        == 1
-    )
+    # The experiment lives in the aggregated API, not in a ConfigMap.
+    assert set(resources) == {'artifact-repositories'}
+    assert [
+        item['spec']['displayName']
+        for item in stored(native_store, 'experiments')
+    ] == ['Training']
     assert (
         client.get_experiment(experiment_id=experiment.experiment_id).to_dict()
         == experiment.to_dict()
@@ -317,7 +374,7 @@ def test_unchanged_experiment_lifecycle_and_response_types(native_api):
         == 'AVAILABLE'
     )
     assert client.delete_experiment(experiment.experiment_id) == {}
-    assert set(resources) == {'artifact-repositories'}
+    assert stored(native_store, 'experiments') == []
     assert all('/apis/v2' not in path for _, path, _ in requests_seen)
 
 
@@ -390,9 +447,18 @@ def test_experiment_archive_cascades_without_terminating_or_restoring_children(
         native_store['schedules']['unrelated-schedule']['spec']['suspend']
         is False
     )
+    # The runs derive their state from the experiment: nothing is written to
+    # them, however many there are, and nothing runs or stops.
     for uid in ['running', 'finished', 'sql-only']:
-        assert resources['run-' + uid]['data']['storageState'] == 'ARCHIVED'
-    assert 'run-unrelated' not in resources
+        assert client.get_run(uid).storage_state == 'ARCHIVED'
+        assert (
+            'pipelines.kubeflow.org/storage-state'
+            not in (
+                native_store['workflows'].get(uid)
+                or native_store['archives'][uid]
+            )['metadata']['labels']
+        )
+    assert client.get_run('unrelated').storage_state == 'AVAILABLE'
     assert native_store['workflows']['running']['status']['phase'] == 'Running'
     assert native_store['workflows']['running']['spec'] == {}
     assert not any(
@@ -406,25 +472,28 @@ def test_experiment_archive_cascades_without_terminating_or_restoring_children(
     ]
     assert '/cron-workflows/' in mutations[0][1]
     assert mutations[-1][1].endswith(
-        '/'
+        '/experiments/'
         + next(
-            name
-            for name, r in resources.items()
-            if r['metadata']['uid'] == experiment_id
+            item['metadata']['name']
+            for item in stored(native_store, 'experiments')
+            if item['metadata']['uid'] == experiment_id
         )
     )
+    assert len(mutations) == 2, mutations
     client.archive_experiment(experiment_id)
     with pytest.raises(server_api.ApiException, match='experiment first'):
         client.unarchive_run('finished')
     client.unarchive_experiment(experiment_id)
     assert native_store['schedules']['scheduled']['spec']['suspend'] is True
+    # Restoring the experiment restores its runs (an accepted deviation: stock
+    # had written each run and left them archived).
     assert all(
-        resources['run-' + uid]['data']['storageState'] == 'ARCHIVED'
+        client.get_run(uid).storage_state == 'AVAILABLE'
         for uid in ['running', 'finished', 'sql-only']
     )
 
 
-@pytest.mark.parametrize('phase', ['listing', 'schedule', 'run-state'])
+@pytest.mark.parametrize('phase', ['listing', 'schedule'])
 def test_experiment_archive_failure_remains_visible_and_retryable(
     archive_fixture, native_store, monkeypatch, phase
 ):
@@ -435,22 +504,13 @@ def test_experiment_archive_failure_remains_visible_and_retryable(
     def request(session, method, url, **kwargs):
         path = urlsplit(url).path
         fail = (
-            (
-                phase == 'listing'
-                and method == 'GET'
-                and path.endswith('/archived-workflows')
-            )
-            or (
-                phase == 'schedule'
-                and method == 'PUT'
-                and path.endswith('/cron-workflows/team/scheduled')
-            )
-            or (
-                phase == 'run-state'
-                and method == 'POST'
-                and kwargs.get('json', {}).get('metadata', {}).get('name')
-                == 'run-finished'
-            )
+            phase == 'listing'
+            and method == 'GET'
+            and path.endswith('/cron-workflows/team')
+        ) or (
+            phase == 'schedule'
+            and method == 'PUT'
+            and path.endswith('/cron-workflows/team/scheduled')
         )
         if blocked and fail:
             response = requests.Response()
@@ -468,44 +528,20 @@ def test_experiment_archive_failure_remains_visible_and_retryable(
         client.get_experiment(experiment_id=experiment_id).storage_state
         == 'AVAILABLE'
     )
-    assert 'run-finished' not in resources
-    if phase in ('listing', 'schedule'):
-        assert (
-            native_store['schedules']['scheduled']['spec']['suspend'] is False
-        )
-        assert 'run-running' not in resources
-    else:
-        assert native_store['schedules']['scheduled']['spec']['suspend'] is True
-        assert resources['run-running']['data']['storageState'] == 'ARCHIVED'
+    assert client.get_run('finished').storage_state == 'AVAILABLE'
+    assert native_store['schedules']['scheduled']['spec']['suspend'] is False
     blocked = False
     client.archive_experiment(experiment_id)
     assert (
         client.get_experiment(experiment_id=experiment_id).storage_state
         == 'ARCHIVED'
     )
-    assert resources['run-finished']['data']['storageState'] == 'ARCHIVED'
-
-
-def test_archive_includes_runs_created_while_suspending_schedules(
-    archive_fixture, native_store, monkeypatch
-):
-    client, experiment_id, resources, _ = archive_fixture
-    original = requests.Session.request
-
-    def request(session, method, url, **kwargs):
-        response = original(session, method, url, **kwargs)
-        if method == 'PUT' and urlsplit(url).path.endswith(
-            '/cron-workflows/team/scheduled'
-        ):
-            late = json.loads(json.dumps(native_store['workflows']['running']))
-            late['metadata'].update(uid='late', name='late')
-            native_store['workflows']['late'] = late
-        return response
-
-    monkeypatch.setattr(requests.Session, 'request', request)
-    client.archive_experiment(experiment_id)
-    assert resources['run-late']['data']['storageState'] == 'ARCHIVED'
-    assert native_store['workflows']['late']['status']['phase'] == 'Running'
+    assert client.get_run('finished').storage_state == 'ARCHIVED'
+    # A run created after the archive is archived too, with no write of its own.
+    late = json.loads(json.dumps(native_store['workflows']['running']))
+    late['metadata'].update(uid='late', name='late')
+    native_store['workflows']['late'] = late
+    assert client.get_run('late').storage_state == 'ARCHIVED'
 
 
 def test_public_filtering_sorting_and_pagination(native_api):
@@ -692,7 +728,7 @@ def test_unchanged_pipeline_upload_version_and_submission(native_api):
         client.get_pipeline_version(
             pipeline.pipeline_id, version.pipeline_version_id
         ).pipeline_spec['kind']
-        == 'WorkflowTemplate'
+        == 'PipelineVersion'
     )
     versions = client.list_pipeline_versions(
         pipeline.pipeline_id, sort_by='created_at desc'
@@ -765,13 +801,33 @@ def test_notebook_links_preserve_operation_namespace(native_api, capsys):
 def test_archive_restore_preserves_run_and_works_after_engine_gc(
     native_api, native_store
 ):
-    client, _, _ = native_api
+    client, _, requests_seen = native_api
     run = client.create_run_from_pipeline_func(
         stock_program, namespace='team'
     ).run_info
     original = native_store['workflows'][run.run_id]
+    assert (
+        original['metadata']['labels']['pipelines.kubeflow.org/storage-state']
+        == 'AVAILABLE'
+    )
     assert client.archive_run(run.run_id) == {}
     assert run.run_id in native_store['workflows']
+    # The label is written by the API server, named for the live workflow.
+    request = next(
+        kwargs['json']
+        for method, path, kwargs in requests_seen
+        if path.endswith('/runstoragestates')
+    )
+    assert request['kind'] == 'RunStorageState'
+    assert request['metadata']['name'] == run.run_id
+    assert request['spec'] == {
+        'storageState': 'ARCHIVED',
+        'workflowName': original['metadata']['name'],
+    }
+    assert (
+        original['metadata']['labels']['pipelines.kubeflow.org/storage-state']
+        == 'ARCHIVED'
+    )
     assert client.get_run(run.run_id).storage_state == 'ARCHIVED'
     listed = client.list_runs(
         filter=json.dumps(
@@ -801,13 +857,7 @@ def test_archive_restore_preserves_run_and_works_after_engine_gc(
     )
     assert client.delete_run(run.run_id) == {}
     assert native_store['archives'] == {}
-    assert not any(
-        item['metadata']
-        .get('labels', {})
-        .get('pipelines.kubeflow.org/resource')
-        == 'run-state'
-        for item in native_store['maps'].values()
-    )
+    assert set(native_store['maps']) == {'artifact-repositories'}
 
 
 def test_terminate_delete_and_experiment_deletion_are_non_cascading(
@@ -1022,7 +1072,7 @@ def test_pipeline_root_override_preserves_version_and_user_literals(
         pipeline.pipeline_id
     ).pipeline_versions[0]
     before = json.dumps(
-        next(iter(native_store['versions'].values())), sort_keys=True
+        stored(native_store, 'pipelineversions')[0], sort_keys=True
     )
     run = client.run_pipeline(
         None,
@@ -1056,9 +1106,7 @@ def test_pipeline_root_override_preserves_version_and_user_literals(
     )
     assert workflow['spec']['artifactRepositoryRef'] == {'key': entry}
     assert (
-        json.dumps(
-            next(iter(native_store['versions'].values())), sort_keys=True
-        )
+        json.dumps(stored(native_store, 'pipelineversions')[0], sort_keys=True)
         == before
     )
 
@@ -1072,7 +1120,7 @@ def test_runs_follow_the_namespace_artifact_repository(
     pipeline = client.upload_pipeline_from_pipeline_func(
         stock_program, namespace='team'
     )
-    version = next(iter(native_store['versions'].values()))
+    version = stored(native_store, 'pipelineversions')[0]
     annotations = version['metadata']['annotations']
     assert annotations['pipelines.kubeflow.org/artifact-repository'] == ''
     assert annotations['pipelines.kubeflow.org/artifact-root-binding'] == 'v1'
@@ -1259,7 +1307,7 @@ def test_upload_pipeline_version_from_a_package_path(
     assert version.pipeline_id == pipeline.pipeline_id
     assert version.display_name == 'Second cut'
     assert version.description == 'Regenerated package'
-    assert version.pipeline_spec['kind'] == 'WorkflowTemplate'
+    assert version.pipeline_spec['kind'] == 'PipelineVersion'
     assert (
         client.get_pipeline_version(
             pipeline.pipeline_id, version.pipeline_version_id
@@ -1267,20 +1315,30 @@ def test_upload_pipeline_version_from_a_package_path(
         == 'Regenerated package'
     )
     assert client.list_pipeline_versions(pipeline.pipeline_id).total_size == 2
-    stored = next(
+    record = next(
         item
-        for item in native_store['versions'].values()
+        for item in stored(native_store, 'pipelineversions')
         if item['metadata']['uid'] == version.pipeline_version_id
     )
     assert (
-        stored['metadata']['labels']['pipelines.kubeflow.org/pipeline']
+        record['metadata']['labels']['pipelines.kubeflow.org/pipeline']
         == pipeline.pipeline_id
     )
     assert (
-        stored['metadata']['annotations'][
+        record['metadata']['annotations'][
             'pipelines.kubeflow.org/version-display-name'
         ]
         == 'Second cut'
+    )
+    # The version holds the compiled WorkflowSpec itself; no WorkflowTemplate
+    # exists anywhere and runs submit it inline.
+    assert (
+        record['spec']['entrypoint']
+        and 'workflowMetadata' not in record['spec']
+    )
+    assert all(
+        '/workflow-templates/' not in path and '/workflowtemplates/' not in path
+        for _, path, _ in native_api[2]
     )
     assert (
         f'?namespace=team#/pipelines/details/{pipeline.pipeline_id}'
@@ -1815,7 +1873,8 @@ def test_root_artifacts_bind_from_run_arguments(native_api, native_store):
         {'name': 'model', 's3': {'key': 'data/model.bin'}}
     ]
     parameters = {
-        p['name']: p['value'] for p in submitted['spec']['arguments']['parameters']
+        p['name']: p['value']
+        for p in submitted['spec']['arguments']['parameters']
     }
     assert parameters['kfp-uri-model'] == uri
     metadata = json.loads(parameters['kfp-meta-model'])
@@ -1826,7 +1885,10 @@ def test_root_artifacts_bind_from_run_arguments(native_api, native_store):
     assert run.runtime_config.parameters == {'model': uri}
     with pytest.raises(ApiException, match="Missing required artifact 'model'"):
         client.create_run_from_pipeline_func(
-            root_artifact_program, arguments={}, run_name='unbound', namespace='team'
+            root_artifact_program,
+            arguments={},
+            run_name='unbound',
+            namespace='team',
         )
     with pytest.raises(ApiException, match='outside the run'):
         client.create_run_from_pipeline_func(

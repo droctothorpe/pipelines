@@ -51,9 +51,12 @@ def test_schedule_enables_disables_and_creates_runs(
         deadline = time.monotonic() + 60
         found = []
         while time.monotonic() < deadline and not found:
+            # Newest first: a long-lived namespace holds far more than a page.
             found = [
                 run
-                for run in client.list_runs(page_size=100).runs
+                for run in client.list_runs(
+                    page_size=100, sort_by='created_at desc'
+                ).runs
                 if run.recurring_run_id == schedule.recurring_run_id
             ]
             if not found:

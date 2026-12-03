@@ -541,7 +541,11 @@ class _Compiler:
             if self.root_absent(name):
                 continue
             self.input_port(
-                inputs, name, port, staged=name in self.staged_graph_inputs, pod=False
+                inputs,
+                name,
+                port,
+                staged=name in self.staged_graph_inputs,
+                pod=False,
             )
         if any(inputs.values()):
             template['inputs'] = {
@@ -911,7 +915,10 @@ class _Compiler:
             # arrives as empty URI/metadata; the runtime passes None.
             absent = {'optional': True} if port.optional else {}
             paths = (
-                ({'path': '/tmp/kfp/inputs/' + name}, {'path': '/tmp/kfp/inputs/' + name + '.json'})
+                (
+                    {'path': '/tmp/kfp/inputs/' + name},
+                    {'path': '/tmp/kfp/inputs/' + name + '.json'},
+                )
                 if pod
                 else ({}, {})
             )
@@ -2046,6 +2053,8 @@ def compile_argo(
         'labels': {
             'pipelines.kubeflow.org/pipeline': name,
             'pipelines.kubeflow.org/version': version,
+            # Run storage state is a label so Argo's archive filters it in SQL.
+            'pipelines.kubeflow.org/storage-state': 'AVAILABLE',
         },
         'annotations': {
             'pipelines.kubeflow.org/display-name': display_name
@@ -2059,7 +2068,6 @@ def compile_argo(
             or component.name,
             'pipelines.kubeflow.org/description': component.description or '',
             'pipelines.kubeflow.org/contract': SCHEMA,
-            'pipelines.kubeflow.org/storage-state': 'AVAILABLE',
             'pipelines.kubeflow.org/parameter-types': _json(
                 {
                     name: argo_parameters.input_kind(port)
@@ -2088,10 +2096,7 @@ def compile_argo(
     if kind == 'WorkflowTemplate':
         spec['workflowMetadata'] = {
             'labels': dict(metadata['labels']),
-            'annotations': {
-                'pipelines.kubeflow.org/storage-state': 'AVAILABLE',
-                **builder.root_annotations,
-            },
+            'annotations': dict(builder.root_annotations),
         }
     if kind == 'CronWorkflow':
         spec = {
@@ -2100,10 +2105,7 @@ def compile_argo(
             'workflowSpec': spec,
             'workflowMetadata': {
                 'labels': metadata['labels'],
-                'annotations': {
-                    'pipelines.kubeflow.org/storage-state': 'AVAILABLE',
-                    **builder.root_annotations,
-                },
+                'annotations': dict(builder.root_annotations),
             },
         }
     return {

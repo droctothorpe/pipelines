@@ -4,12 +4,12 @@ metadata:
   labels:
     pipelines.kubeflow.org/pipeline: runtime-resource-request-pipeline
     pipelines.kubeflow.org/version: 94ec8af28c3b
+    pipelines.kubeflow.org/storage-state: AVAILABLE
   annotations:
     pipelines.kubeflow.org/display-name: runtime-resource-request-pipeline
     pipelines.kubeflow.org/description: An example on how to make resource requests
       at runtime.
     pipelines.kubeflow.org/contract: kfp-argo/v1
-    pipelines.kubeflow.org/storage-state: AVAILABLE
     pipelines.kubeflow.org/parameter-types: '{"n":"Integer"}'
     pipelines.kubeflow.org/artifact-repository: ''
     pipelines.kubeflow.org/artifact-bucket: ''
@@ -222,8 +222,8 @@ spec:
     labels:
       pipelines.kubeflow.org/pipeline: runtime-resource-request-pipeline
       pipelines.kubeflow.org/version: 94ec8af28c3b
-    annotations:
       pipelines.kubeflow.org/storage-state: AVAILABLE
+    annotations:
       pipelines.kubeflow.org/artifact-repository: ''
       pipelines.kubeflow.org/artifact-bucket: ''
       pipelines.kubeflow.org/artifact-key-prefix: ''

@@ -36,8 +36,18 @@ EXPERIMENT = 'pipelines.kubeflow.org/experiment'
 DISPLAY_NAME = 'pipelines.kubeflow.org/display-name'
 DESCRIPTION = 'pipelines.kubeflow.org/description'
 VERSION_ID = 'pipelines.kubeflow.org/version-id'
-TEMPLATE = 'pipelines.kubeflow.org/workflow-template'
 PARAMETER_TYPES = 'pipelines.kubeflow.org/parameter-types'
+STORAGE_STATE = 'pipelines.kubeflow.org/storage-state'
+# Experiments, pipelines and pipeline versions are served by the native
+# aggregated API (SQL behind the kube-apiserver), never by etcd objects.
+API_GROUP = 'pipelines.kubeflow.org'
+API_VERSION = 'v1alpha1'
+API = f'/kubernetes/apis/{API_GROUP}/{API_VERSION}'
+KINDS = {
+    'experiments': 'Experiment',
+    'pipelines': 'Pipeline',
+    'pipelineversions': 'PipelineVersion',
+}
 
 
 def timestamp(value):
@@ -88,10 +98,14 @@ class NativeBackend:
     def _maps_path(self, namespace):
         return f'/kubernetes/api/v1/namespaces/{segment(namespace)}/configmaps'
 
-    def _maps(self, kind, namespace):
+    def _objects_path(self, plural, namespace):
+        return f'{API}/namespaces/{segment(namespace)}/{plural}'
+
+    def _objects(self, plural, namespace, selector=None):
+        params = {'labelSelector': selector} if selector else None
         return self.transport.collection(
-            self._maps_path(namespace),
-            params={'labelSelector': f'{RESOURCE}={kind}'},
+            self._objects_path(plural, namespace),
+            params=params,
             kubernetes=True,
         )
 
@@ -101,24 +115,39 @@ class NativeBackend:
             self._known_namespaces[metadata['uid']] = metadata['namespace']
         return resource
 
-    def _find_map(self, kind, identity, namespace=None):
+    def _find(self, plural, identity, namespace=None):
         namespace = (
             namespace
             or self._known_namespaces.get(identity)
             or self._namespace()
         )
-        for item in self._maps(kind, namespace):
+        for item in self._objects(plural, namespace):
             if item['metadata'].get('uid') == identity:
                 return self._remember(item)
-        raise not_found(kind, identity)
+        raise not_found(KINDS.get(plural, plural), identity)
 
-    def _delete_map(self, resource):
+    def _delete_object(self, plural, resource):
         metadata = resource['metadata']
         if not metadata.get('uid'):
             raise models.ApiException(
                 status=409,
                 reason='Refresh the resource before deleting it; its UID is missing.',
             )
+        self.transport.request(
+            'DELETE',
+            self._objects_path(plural, metadata['namespace'])
+            + '/'
+            + segment(metadata['name']),
+            body={
+                'apiVersion': 'v1',
+                'kind': 'DeleteOptions',
+                'preconditions': {'uid': metadata['uid']},
+            },
+        )
+        return {}
+
+    def _delete_map(self, resource):
+        metadata = resource['metadata']
         self.transport.request(
             'DELETE',
             self._maps_path(metadata['namespace'])
@@ -154,15 +183,15 @@ class NativeBackend:
 
     def _experiment(self, resource, latest_runs=None):
         self._remember(resource)
-        metadata, data = resource['metadata'], resource.get('data', {})
+        metadata, spec = resource['metadata'], resource.get('spec', {})
         latest = latest_runs or {}
         return models.V2Experiment(
             experiment_id=metadata['uid'],
-            display_name=data.get('displayName', metadata['name']),
-            description=data.get('description'),
+            display_name=spec.get('displayName', metadata['name']),
+            description=spec.get('description'),
             namespace=metadata.get('namespace'),
             created_at=timestamp(metadata.get('creationTimestamp')),
-            storage_state=data.get('storageState', 'AVAILABLE'),
+            storage_state=spec.get('storageState', 'AVAILABLE'),
             last_run_created_at=latest.get(metadata['uid'])
             or latest.get(metadata['name']),
         )
@@ -194,20 +223,19 @@ class NativeBackend:
     def experiment_service_create_experiment(self, experiment):
         namespace = self._namespace(experiment.namespace)
         # Stock kept experiment names unique per namespace (409 on a repeat).
-        # Naming the ConfigMap after the display name lets the API server
-        # enforce that atomically, including for concurrent creators.
+        # Naming the object after the display name lets the API enforce that
+        # atomically, including for concurrent creators.
         digest = hashlib.sha256(
             f'{namespace}/{experiment.display_name}'.encode()
         ).hexdigest()[:16]
         resource = {
-            'apiVersion': 'v1',
-            'kind': 'ConfigMap',
+            'apiVersion': f'{API_GROUP}/{API_VERSION}',
+            'kind': 'Experiment',
             'metadata': {
                 'name': 'experiment-' + digest,
                 'namespace': namespace,
-                'labels': {RESOURCE: 'experiment'},
             },
-            'data': {
+            'spec': {
                 'displayName': experiment.display_name,
                 'description': experiment.description or '',
                 'storageState': 'AVAILABLE',
@@ -215,7 +243,9 @@ class NativeBackend:
         }
         try:
             created = self.transport.request(
-                'POST', self._maps_path(namespace), body=resource
+                'POST',
+                self._objects_path('experiments', namespace),
+                body=resource,
             )
         except models.ApiException as error:
             if error.status != 409:
@@ -238,7 +268,7 @@ class NativeBackend:
         latest = self._latest_runs(namespace)
         values = [
             self._experiment(item, latest)
-            for item in self._maps('experiment', namespace)
+            for item in self._objects('experiments', namespace)
         ]
         return self._page(
             models.V2ListExperimentsResponse,
@@ -252,13 +282,24 @@ class NativeBackend:
         )
 
     def experiment_service_get_experiment(self, experiment_id):
-        resource = self._find_map('experiment', experiment_id)
+        resource = self._find('experiments', experiment_id)
         return self._experiment(
             resource, self._latest_runs(resource['metadata']['namespace'])
         )
 
+    def _archived_experiments(self, namespace):
+        """Identities of the namespace's archived experiments: a run is
+        archived when its own label says so or its experiment is."""
+        archived = set()
+        for item in self._objects('experiments', namespace):
+            if item.get('spec', {}).get('storageState') == 'ARCHIVED':
+                archived.update(
+                    {item['metadata'].get('uid'), item['metadata']['name']}
+                )
+        return archived
+
     def _experiment_storage(self, experiment_id, state):
-        resource = self._find_map('experiment', experiment_id)
+        resource = self._find('experiments', experiment_id)
         metadata = resource['metadata']
         if state == 'ARCHIVED':
             namespace = metadata['namespace']
@@ -274,34 +315,19 @@ class NativeBackend:
                 .get(EXPERIMENT)
                 in identities
             ]
-
-            def associated_runs():
-                return [
-                    run
-                    for run in self._workflow_resources(namespace).values()
-                    if run['metadata'].get('namespace') == namespace
-                    and run['metadata'].get('labels', {}).get(EXPERIMENT)
-                    in identities
-                ]
-
-            runs = associated_runs()
             for schedule in schedules:
                 try:
                     self._set_schedule_suspended(schedule, True)
                 except models.ApiException as error:
                     if error.status != 404:
                         raise
-            if schedules:
-                # Include runs created while suspension requests were in flight.
-                runs = associated_runs()
-            for run in runs:
-                self._set_run_storage(run, 'ARCHIVED')
-        # Publish the experiment state last. Partial failures remain retryable;
-        # restoring an experiment deliberately leaves its children unchanged.
-        resource.setdefault('data', {})['storageState'] = state
+        # The runs are not touched: their storage state derives from the
+        # experiment's, however many there are. Publishing the experiment state
+        # last keeps a partial failure retryable.
+        resource.setdefault('spec', {})['storageState'] = state
         self.transport.request(
             'PUT',
-            self._maps_path(metadata['namespace'])
+            self._objects_path('experiments', metadata['namespace'])
             + '/'
             + segment(metadata['name']),
             body=resource,
@@ -315,15 +341,15 @@ class NativeBackend:
         return self._experiment_storage(experiment_id, 'AVAILABLE')
 
     def experiment_service_delete_experiment(self, experiment_id):
-        experiment = self._find_map('experiment', experiment_id)
-        if experiment.get('data', {}).get('displayName') == 'Default':
+        experiment = self._find('experiments', experiment_id)
+        if experiment.get('spec', {}).get('displayName') == 'Default':
             # Stock refuses as well; the default experiment anchors runs
             # created without one.
             raise models.ApiException(
                 status=400,
                 reason='The default experiment cannot be deleted.',
             )
-        return self._delete_map(experiment)
+        return self._delete_object('experiments', experiment)
 
     def _workflow_spec(self, run, enable_caching=None, cache_key=None):
         if run.pipeline_spec:
@@ -356,7 +382,9 @@ class NativeBackend:
         }
         from kfp.client._root_artifacts import declared
 
-        unknown = set(supplied) - definitions.keys() - declared(manifest, spec).keys()
+        unknown = (
+            set(supplied) - definitions.keys() - declared(manifest, spec).keys()
+        )
         if unknown:
             raise models.ApiException(
                 status=400,
@@ -387,7 +415,9 @@ class NativeBackend:
             spec['serviceAccountName'] = run.service_account
         return manifest, spec, parameters
 
-    def _bind_root_artifacts(self, manifest, spec, namespace, runtime_config, root):
+    def _bind_root_artifacts(
+        self, manifest, spec, namespace, runtime_config, root
+    ):
         """Root artifact inputs take their URIs from the run arguments (A29);
         the bound URIs are reported with the run's parameters."""
         from kfp.client._root_artifacts import bind_root_artifacts
@@ -435,7 +465,7 @@ class NativeBackend:
 
         prepare_staging(spec, lambda name: self._config_map(namespace, name))
 
-    def _run(self, resource, storage_state='AVAILABLE', pod_uids=None):
+    def _run(self, resource, archived_experiments=(), pod_uids=None):
         from kfp.client._task_details import tasks
 
         details = tasks(resource, pod_uids)
@@ -459,6 +489,11 @@ class NativeBackend:
             metadata.get('labels', {}),
             metadata.get('annotations', {}),
         )
+        storage_state = labels.get(STORAGE_STATE) or annotations.get(
+            STORAGE_STATE, 'AVAILABLE'
+        )
+        if labels.get(EXPERIMENT) in archived_experiments:
+            storage_state = 'ARCHIVED'
         state = {
             'Pending': 'PENDING',
             'Running': 'RUNNING',
@@ -552,14 +587,12 @@ class NativeBackend:
     def _experiment_for_run(self, run):
         namespace = self._namespace(run.namespace)
         if run.experiment_id:
-            experiment = self._find_map(
-                'experiment', run.experiment_id, namespace
-            )
+            experiment = self._find('experiments', run.experiment_id, namespace)
         else:
             experiments = [
                 item
-                for item in self._maps('experiment', namespace)
-                if item.get('data', {}).get('displayName') == 'Default'
+                for item in self._objects('experiments', namespace)
+                if item.get('spec', {}).get('displayName') == 'Default'
             ]
             if experiments:
                 experiment = experiments[0]
@@ -569,8 +602,8 @@ class NativeBackend:
                         display_name='Default', namespace=namespace
                     )
                 )
-                experiment = self._find_map(
-                    'experiment', created.experiment_id, namespace
+                experiment = self._find(
+                    'experiments', created.experiment_id, namespace
                 )
         return experiment
 
@@ -588,7 +621,6 @@ class NativeBackend:
         )
         self._prepare_staging(spec, namespace)
         annotations = {
-            'pipelines.kubeflow.org/storage-state': 'AVAILABLE',
             DISPLAY_NAME: run.display_name,
             DESCRIPTION: run.description or '',
             'pipelines.kubeflow.org/parameters': json.dumps(
@@ -607,10 +639,10 @@ class NativeBackend:
         labels = {
             **manifest.get('metadata', {}).get('labels', {}),
             EXPERIMENT: experiment['metadata']['uid'],
+            STORAGE_STATE: 'AVAILABLE',
         }
         if run.pipeline_version_reference:
             labels[VERSION_ID] = manifest['metadata']['uid']
-            annotations[TEMPLATE] = manifest['metadata']['name']
         if root:
             annotations['pipelines.kubeflow.org/pipeline-root'] = root
         annotations.update(
@@ -694,10 +726,9 @@ class NativeBackend:
 
     def run_service_get_run(self, run_id):
         resource, live = self._workflow(run_id)
-        states = self._run_states(resource['metadata']['namespace'])
         return self._run(
             resource,
-            states.get(run_id, 'AVAILABLE'),
+            self._archived_experiments(resource['metadata']['namespace']),
             self._pod_uids(resource) if live else None,
         )
 
@@ -727,24 +758,24 @@ class NativeBackend:
         info = self.transport.request('GET', '/argo/api/v1/info')
         return info.get('managedNamespace') or self._namespace()
 
-    def _versions(self, namespace):
-        return self.transport.collection(
-            f'/argo/api/v1/workflow-templates/{segment(namespace)}',
-            params={'listOptions.labelSelector': PIPELINE},
+    def _versions(self, namespace, pipeline_id):
+        """The pipeline's versions: PipelineVersion objects whose ``spec`` is
+        the compiled Argo WorkflowSpec, selected by the pipeline label in the
+        API's database."""
+        return self._objects(
+            'pipelineversions', namespace, f'{PIPELINE}={pipeline_id}'
         )
 
     def _pipeline(self, resource):
         self._remember(resource)
-        metadata, data = resource['metadata'], resource.get('data', {})
+        metadata, spec = resource['metadata'], resource.get('spec', {})
         return models.V2Pipeline(
             pipeline_id=metadata['uid'],
             name=metadata['name'],
-            display_name=data.get('displayName', metadata['name']),
-            description=data.get('description'),
+            display_name=spec.get('displayName', metadata['name']),
+            description=spec.get('description'),
             created_at=timestamp(metadata.get('creationTimestamp')),
-            namespace=None
-            if data.get('shared') == 'true'
-            else metadata['namespace'],
+            namespace=None if spec.get('shared') else metadata['namespace'],
         )
 
     def _pipeline_record(self, pipeline_id):
@@ -753,11 +784,11 @@ class NativeBackend:
             or self._pipeline_namespace()
         )
         try:
-            return self._find_map('pipeline', pipeline_id, namespace)
+            return self._find('pipelines', pipeline_id, namespace)
         except models.ApiException as error:
             if error.status != 404 or namespace == self._namespace():
                 raise
-            return self._find_map('pipeline', pipeline_id, self._namespace())
+            return self._find('pipelines', pipeline_id, self._namespace())
 
     def _version(self, resource):
         self._remember(resource)
@@ -765,7 +796,7 @@ class NativeBackend:
         annotations = metadata.get('annotations', {})
         manifest = copy.deepcopy(resource)
         manifest.update(
-            apiVersion='argoproj.io/v1alpha1', kind='WorkflowTemplate'
+            apiVersion=f'{API_GROUP}/{API_VERSION}', kind='PipelineVersion'
         )
         return models.V2PipelineVersion(
             pipeline_id=metadata.get('labels', {}).get(PIPELINE),
@@ -794,11 +825,11 @@ class NativeBackend:
         filter=None,
     ):
         storage_namespace = self._pipeline_namespace(namespace)
-        resources = self._maps('pipeline', storage_namespace)
+        resources = self._objects('pipelines', storage_namespace)
         values = [
             self._pipeline(resource)
             for resource in resources
-            if (resource.get('data', {}).get('shared') == 'true')
+            if bool(resource.get('spec', {}).get('shared'))
             == (namespace is None)
         ]
         return self._page(
@@ -818,12 +849,7 @@ class NativeBackend:
     def _create_version(self, document, pipeline, name, description=None):
         namespace = pipeline['metadata']['namespace']
         pipeline_id = pipeline['metadata']['uid']
-        versions = [
-            resource
-            for resource in self._versions(namespace)
-            if resource['metadata'].get('labels', {}).get(PIPELINE)
-            == pipeline_id
-        ]
+        versions = self._versions(namespace, pipeline_id)
         if any(
             self._version(resource).display_name == name
             for resource in versions
@@ -837,8 +863,11 @@ class NativeBackend:
             if manifest['kind'] == 'CronWorkflow'
             else manifest['spec']
         )
-        resource_name = 'version-' + str(uuid4())
+        # Runs are submitted with this spec inline; the package's template
+        # defaults for workflow metadata belong to each submission instead.
+        spec.pop('workflowMetadata', None)
         labels = {
+            **manifest.get('metadata', {}).get('labels', {}),
             PIPELINE: pipeline_id,
             'pipelines.kubeflow.org/version': hashlib.sha256(
                 json.dumps(spec, sort_keys=True).encode()
@@ -846,19 +875,16 @@ class NativeBackend:
         }
         annotations = {
             **manifest.get('metadata', {}).get('annotations', {}),
-            DISPLAY_NAME: pipeline['data']['displayName'],
-            DESCRIPTION: pipeline['data'].get('description', ''),
+            DISPLAY_NAME: pipeline['spec']['displayName'],
+            DESCRIPTION: pipeline['spec'].get('description', ''),
             'pipelines.kubeflow.org/version-display-name': name,
             'pipelines.kubeflow.org/version-description': description or '',
         }
-        spec.setdefault('workflowMetadata', {}).setdefault('labels', {}).update(
-            labels
-        )
         resource = {
-            'apiVersion': 'argoproj.io/v1alpha1',
-            'kind': 'WorkflowTemplate',
+            'apiVersion': f'{API_GROUP}/{API_VERSION}',
+            'kind': 'PipelineVersion',
             'metadata': {
-                'name': resource_name,
+                'name': 'version-' + str(uuid4()),
                 'namespace': namespace,
                 'labels': labels,
                 'annotations': annotations,
@@ -867,8 +893,8 @@ class NativeBackend:
         }
         response = self.transport.request(
             'POST',
-            f'/argo/api/v1/workflow-templates/{segment(namespace)}',
-            body={'namespace': namespace, 'template': resource},
+            self._objects_path('pipelineversions', namespace),
+            body=resource,
         )
         return self._version(response)
 
@@ -877,37 +903,41 @@ class NativeBackend:
     ):
         document = extract_pipeline(pipeline_package_path)
         storage_namespace = self._pipeline_namespace(namespace)
-        resources = self._maps('pipeline', storage_namespace)
-        if any(
-            resource.get('data', {}).get('displayName') == name
-            and (resource.get('data', {}).get('shared') == 'true')
-            == (namespace is None)
-            for resource in resources
-        ):
-            raise models.ApiException(
-                status=409, reason=f'Pipeline {name!r} already exists.'
-            )
+        shared = namespace is None
+        # The object name derives from the display name, so the API refuses a
+        # concurrent duplicate atomically, as it does for experiments.
+        digest = hashlib.sha256(
+            f'{storage_namespace}/{shared}/{name}'.encode()
+        ).hexdigest()[:16]
         resource = {
-            'apiVersion': 'v1',
-            'kind': 'ConfigMap',
+            'apiVersion': f'{API_GROUP}/{API_VERSION}',
+            'kind': 'Pipeline',
             'metadata': {
-                'name': 'pipeline-' + str(uuid4()),
+                'name': 'pipeline-' + digest,
                 'namespace': storage_namespace,
-                'labels': {RESOURCE: 'pipeline'},
             },
-            'data': {
+            'spec': {
                 'displayName': name,
                 'description': description or '',
-                'shared': str(namespace is None).lower(),
+                'shared': shared,
             },
         }
-        pipeline = self.transport.request(
-            'POST', self._maps_path(storage_namespace), body=resource
-        )
+        try:
+            pipeline = self.transport.request(
+                'POST',
+                self._objects_path('pipelines', storage_namespace),
+                body=resource,
+            )
+        except models.ApiException as error:
+            if error.status != 409:
+                raise
+            raise models.ApiException(
+                status=409, reason=f'Pipeline {name!r} already exists.'
+            ) from error
         try:
             self._create_version(document, pipeline, name, description)
         except Exception:
-            self._delete_map(pipeline)
+            self._delete_object('pipelines', pipeline)
             raise
         return self._pipeline(pipeline)
 
@@ -927,9 +957,9 @@ class NativeBackend:
         pipeline = self._pipeline_record(pipeline_id)
         values = [
             self._version(resource)
-            for resource in self._versions(pipeline['metadata']['namespace'])
-            if resource['metadata'].get('labels', {}).get(PIPELINE)
-            == pipeline_id
+            for resource in self._versions(
+                pipeline['metadata']['namespace'], pipeline_id
+            )
         ]
         return self._page(
             models.V2ListPipelineVersionsResponse,
@@ -956,18 +986,7 @@ class NativeBackend:
         raise not_found('pipeline version', pipeline_version_id)
 
     def _delete_version(self, version):
-        metadata = version.pipeline_spec['metadata']
-        self.transport.request(
-            'DELETE',
-            f'/kubernetes/apis/argoproj.io/v1alpha1/namespaces/{segment(metadata["namespace"])}/workflowtemplates/{segment(metadata["name"])}',
-            body={
-                'apiVersion': 'v1',
-                'kind': 'DeleteOptions',
-                'propagationPolicy': 'Orphan',
-                'preconditions': {'uid': metadata['uid']},
-            },
-        )
-        return {}
+        return self._delete_object('pipelineversions', version.pipeline_spec)
 
     def pipeline_service_delete_pipeline_version(
         self, pipeline_id, pipeline_version_id
@@ -990,15 +1009,7 @@ class NativeBackend:
                 status=400,
                 reason=f'Pipeline {pipeline_id} still has {len(versions)} version(s); delete them before the pipeline.',
             )
-        return self._delete_map(pipeline)
-
-    def _run_states(self, namespace):
-        return {
-            resource.get('data', {}).get('runId'): resource.get('data', {}).get(
-                'storageState', 'AVAILABLE'
-            )
-            for resource in self._maps('run-state', namespace)
-        }
+        return self._delete_object('pipelines', pipeline)
 
     def _workflow_resources(self, namespace, tolerate_archive=False):
         """Live and archived workflows by UID.
@@ -1042,53 +1053,41 @@ class NativeBackend:
         }
 
     def _run_storage(self, run_id, state):
-        workflow, _ = self._workflow(run_id)
+        workflow, live = self._workflow(run_id)
+        namespace = workflow['metadata']['namespace']
         experiment_id = workflow['metadata'].get('labels', {}).get(EXPERIMENT)
         if state == 'AVAILABLE' and experiment_id:
-            experiment = self._find_map(
-                'experiment', experiment_id, workflow['metadata']['namespace']
-            )
-            if experiment.get('data', {}).get('storageState') == 'ARCHIVED':
+            experiment = self._find('experiments', experiment_id, namespace)
+            if experiment.get('spec', {}).get('storageState') == 'ARCHIVED':
                 raise models.ApiException(
                     status=400,
                     reason='Unarchive the experiment first to allow the run to be restored.',
                 )
-        return self._set_run_storage(workflow, state)
+        return self._set_run_storage(workflow, live, state)
 
-    def _set_run_storage(self, workflow, state):
-        run_id = workflow['metadata']['uid']
-        namespace = workflow['metadata']['namespace']
-        name = 'run-' + run_id
-        path = self._maps_path(namespace) + '/' + segment(name)
-        try:
-            resource = self.transport.request('GET', path)
-        except models.ApiException as error:
-            if error.status != 404:
-                raise
-            resource = None
-        if resource is not None:
-            if resource.get('data', {}).get('runId') != run_id:
-                raise models.ApiException(
-                    status=409, reason='Run-state identity does not match.'
-                )
-            if resource['data'].get('storageState') == state:
-                return {}
-            resource['data']['storageState'] = state
-            self.transport.request('PUT', path, body=resource)
-        else:
-            resource = {
-                'apiVersion': 'v1',
-                'kind': 'ConfigMap',
+    def _set_run_storage(self, workflow, live, state):
+        """The storage-state label is written where the run lives: the API
+        server patches a live workflow and rewrites an archived row, since
+        Argo Server cannot change archived workflows."""
+        metadata = workflow['metadata']
+        if metadata.get('labels', {}).get(STORAGE_STATE) == state:
+            return {}
+        spec = {'storageState': state}
+        if live:
+            spec['workflowName'] = metadata['name']
+        self.transport.request(
+            'POST',
+            self._objects_path('runstoragestates', metadata['namespace']),
+            body={
+                'apiVersion': f'{API_GROUP}/{API_VERSION}',
+                'kind': 'RunStorageState',
                 'metadata': {
-                    'name': name,
-                    'namespace': namespace,
-                    'labels': {RESOURCE: 'run-state'},
+                    'name': metadata['uid'],
+                    'namespace': metadata['namespace'],
                 },
-                'data': {'runId': run_id, 'storageState': state},
-            }
-            self.transport.request(
-                'POST', self._maps_path(namespace), body=resource
-            )
+                'spec': spec,
+            },
+        )
         return {}
 
     def run_service_archive_run(self, run_id):
@@ -1108,12 +1107,12 @@ class NativeBackend:
     ):
         namespace = self._namespace(namespace)
         if experiment_id:
-            experiment = self._find_map('experiment', experiment_id, namespace)
+            experiment = self._find('experiments', experiment_id, namespace)
             namespace = experiment['metadata']['namespace']
         merged = self._workflow_resources(namespace, tolerate_archive=True)
-        states = self._run_states(namespace)
+        archived = self._archived_experiments(namespace)
         values = [
-            self._run(resource, states.get(uid, 'AVAILABLE'))
+            self._run(resource, archived)
             for uid, resource in merged.items()
             if not experiment_id
             or resource['metadata'].get('labels', {}).get(EXPERIMENT)
@@ -1175,9 +1174,6 @@ class NativeBackend:
         except models.ApiException as error:
             if error.status != 404:
                 raise
-        for state in self._maps('run-state', metadata['namespace']):
-            if state.get('data', {}).get('runId') == run_id:
-                self._delete_map(state)
         return {}
 
     def _schedules(self, namespace):
@@ -1306,7 +1302,11 @@ class NativeBackend:
         )
         parameters.update(
             self._bind_root_artifacts(
-                manifest, workflow, namespace, recurring_run.runtime_config, root
+                manifest,
+                workflow,
+                namespace,
+                recurring_run.runtime_config,
+                root,
             )
         )
         self._prepare_staging(workflow, namespace)
@@ -1314,11 +1314,11 @@ class NativeBackend:
         labels = {
             **manifest.get('metadata', {}).get('labels', {}),
             EXPERIMENT: experiment['metadata']['uid'],
+            STORAGE_STATE: 'AVAILABLE',
         }
         if recurring_run.pipeline_version_reference:
             labels[VERSION_ID] = manifest['metadata']['uid']
         workflow_annotations = {
-            'pipelines.kubeflow.org/storage-state': 'AVAILABLE',
             'pipelines.kubeflow.org/parameters': json.dumps(
                 parameters, allow_nan=False
             ),
@@ -1334,8 +1334,6 @@ class NativeBackend:
         )
         if root:
             workflow_annotations['pipelines.kubeflow.org/pipeline-root'] = root
-        if manifest.get('metadata', {}).get('uid'):
-            workflow_annotations[TEMPLATE] = manifest['metadata']['name']
         workflow_annotations.update(
             self._bind_plugins(
                 workflow,
@@ -1417,7 +1415,7 @@ class NativeBackend:
     ):
         namespace = self._namespace(namespace)
         if experiment_id:
-            namespace = self._find_map('experiment', experiment_id, namespace)[
+            namespace = self._find('experiments', experiment_id, namespace)[
                 'metadata'
             ]['namespace']
         values = [

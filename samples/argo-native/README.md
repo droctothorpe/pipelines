@@ -37,6 +37,7 @@ npm ci
 npm run build
 cd ..
 docker build -f samples/argo-native/Dockerfile.ui -t kfp-argo-ui:dev .
+docker build -f samples/argo-native/Dockerfile.api -t kfp-apiserver:dev .
 
 uv run python samples/argo-native/deploy.py > /tmp/kfp-argo-deployment.yaml
 kubectl --context orbstack -n kfp-argo apply --server-side -f /tmp/kfp-argo-deployment.yaml
@@ -47,12 +48,16 @@ kubectl --context orbstack -n kfp-argo rollout status deploy/minio
 kubectl --context orbstack -n kfp-argo rollout status deploy/workflow-controller
 kubectl --context orbstack -n kfp-argo rollout status deploy/argo-server
 kubectl --context orbstack -n kfp-argo rollout status deploy/kfp-argo-ui
+kubectl --context orbstack -n kfp-argo rollout status deploy/kfp-apiserver
+kubectl --context orbstack wait --for=condition=Available apiservice/v1alpha1.pipelines.kubeflow.org
 ```
 
 `deploy.py` uses `third_party/argo/VERSION` (verified with v4.1.6), PostgreSQL
 archive/node-status offloading, and PVCs for SQL and object-store data. It configures
-Argo **client** authentication, namespace-scoped editor/reader roles, and a static
-Nginx UI/proxy with no Kubernetes privileges of its own. No browser token is built
+Argo **client** authentication, namespace-scoped editor/reader roles, a static
+Nginx UI/proxy with no Kubernetes privileges of its own, and the
+[aggregated pipelines API](#metadata-api) that keeps experiments, pipelines and
+pipeline versions in the archive's database. No browser token is built
 into the image, put in a URL, or stored in browser storage.
 
 Keep this running:
@@ -171,6 +176,41 @@ mode on every PR against a tenant namespace, setting the identity header directl
 in place of a gateway; `test/e2e/multi-user-roles.yaml` stands in for the profile
 controller's bindings.
 
+## Metadata API
+
+Experiments, pipelines and pipeline versions are not etcd objects. They are
+served by `kfp-apiserver` (`samples/argo-native/apiserver/`), a small Python
+server registered with the kube-apiserver as the aggregated API group
+`pipelines.kubeflow.org/v1alpha1` (resources `experiments`, `pipelines`,
+`pipelineversions`), and stored in two SQL tables (`kfp_objects`, `kfp_labels`)
+in the same database as Argo's archive. To clients it is Kubernetes: the SDK and
+the UI address `/apis/pipelines.kubeflow.org/v1alpha1/namespaces/<ns>/...` with
+their Kubernetes credentials, `kubectl get experiments -n <ns>` works, and the
+`argo-ui-read`/`argo-ui-edit` roles (and the aggregated Kubeflow roles) grant the
+new resources. The kube-apiserver authenticates and authorizes every request with
+RBAC before proxying it over mTLS; the server verifies the aggregator's front-proxy
+client certificate (read from `extension-apiserver-authentication` in kube-system)
+and stores objects. Label selectors, `limit`/`continue` paging, optimistic
+`resourceVersion` updates, JSON/merge patches and UID-preconditioned deletes work;
+`watch` is refused (list and poll). `--api-database-url` points the server at a
+PostgreSQL or MySQL database (default: the quick-start PostgreSQL through the
+`argo-postgres-config` Secret); SQLite serves tests.
+
+A `PipelineVersion`'s `spec` is the compiled Argo WorkflowSpec itself. Runs and
+CronWorkflows are submitted with that spec inline, so no WorkflowTemplate object
+exists anywhere and nothing durable lives in etcd: live Workflows, CronWorkflows
+and the small per-namespace ConfigMaps (cache, launcher, schedule limits) are the
+working set, Argo's archive and these tables are the record.
+
+A run's storage state is the `pipelines.kubeflow.org/storage-state` label on its
+workflow, so Argo Server's archive filters it in SQL. A run is archived when that
+label says so or when its experiment is archived; archiving an experiment writes
+one object and suspends its schedules, however many runs it has, and restoring it
+shows its runs again. Archiving a single run posts a `RunStorageState` to the
+same API: the server patches the workflow if it is still in etcd (and asks the
+controller to re-archive it) and rewrites the label in Argo's archived row and
+labels table otherwise, the only writes it makes to Argo's tables.
+
 ## Artifact storage
 
 Compiled packages name no bucket. Each output artifact carries only a key, and
@@ -262,35 +302,38 @@ L rows) for what differs from stock.
 `WorkflowTemplate`; `resource_kind='Workflow'` creates a standalone run and
 `resource_kind='CronWorkflow', schedule='0 9 * * *'` creates a suspended schedule.
 
-For the local example:
+For the local example, compile and upload through the SDK (the file is the
+package format; the cluster never holds a WorkflowTemplate):
 
 ```sh
 uv run python samples/argo-native/compile_demo.py --output /tmp/native-pipeline.yaml
-kubectl --context orbstack -n kfp-argo apply -f /tmp/native-pipeline.yaml
+KFP_TEST_HOST=http://127.0.0.1:3003 KFP_TEST_NAMESPACE=kfp-argo \
+  KFP_TEST_TOKEN="$(kubectl --context orbstack -n kfp-argo create token argo-ui-editor --duration=2h)" \
+  uv run python samples/argo-native/upload_demo.py /tmp/native-pipeline.yaml
+kubectl --context orbstack -n kfp-argo get pipelines,pipelineversions
 ```
 
 The helper verifies the Docker image ID and creates a `kfp-<sha256>` image tag,
 refusing to overwrite a conflicting snapshot. `Compiler(image_digests={...})`
 uses that content-named local reference, so later rebuilds of `:dev` do not change
 an existing version's image. For registry images, use an actual immutable digest
-in `base_image`. Kubernetes does not itself enforce tag or WorkflowTemplate
-immutability; do not mutate content-named resources outside this convention.
+in `base_image`. Kubernetes does not itself enforce tag immutability; do not
+mutate content-named images outside this convention.
 
 Use **Pipelines → Upload pipeline** to upload a compiled WorkflowTemplate YAML
-file. Expand a pipeline row or use its graph's **Show Summary** card to select a
+file; it becomes a `Pipeline` and a `PipelineVersion` in the metadata API. Expand
+a pipeline row or use its graph's **Show Summary** card to select a
 version. **Create run** opens the normal run form with parameters, an experiment
 selector and one-off/recurring choices. Recurring runs create CronWorkflows that
-start enabled; their details page disables and re-enables them. Versions are
-create-only;
-the editor role cannot update them. Experiments are ConfigMaps, and membership is
-a label rather than an owner reference.
+start enabled; their details page disables and re-enables them. Experiments are
+`Experiment` objects, and run membership is a label rather than an owner reference.
 
-**Runs → Active / Archived** separates live Workflow CRs from archive-only records.
-**Archive** verifies SQL persistence before deleting a completed live Workflow and
-its pods. Its artifacts and logs remain accessible by UID. **Restore** returns an
-archived run to the active list; experiments archive and restore as a unit (A16).
-Namespace metadata transfer is unavailable. Experiment
-ConfigMap deletion remains a Kubernetes operation, not a custom UI button.
+**Runs → Active / Archived** separates runs whose storage-state label (or
+experiment) says archived from the rest, whether the workflow is still in etcd or
+only in Argo's archive. **Archive** writes that label through the metadata API;
+artifacts and logs remain accessible by UID. **Restore** returns an archived run
+to the active list unless its experiment is archived; experiments archive and
+restore as a unit (A16). Namespace metadata transfer is unavailable.
 
 A compiled WorkflowTemplate is also a component. `components.load_component_from_file`
 (or `_text`/`_url`) accepts the file `compile` wrote for a component or a whole
@@ -329,7 +372,8 @@ export ARGO_HTTP1=true
 export ARGO_SECURE=false
 export ARGO_TOKEN="Bearer $(kubectl --context orbstack -n kfp-argo create token argo-ui-editor --duration=2h)"
 argo list -n kfp-argo
-argo submit -n kfp-argo --from workflowtemplate/NAME_FROM_NATIVE_PIPELINE_YAML --watch
+kubectl --context orbstack -n kfp-argo get pipelineversions
+argo submit -n kfp-argo /tmp/uncached-run.yaml --watch  # a resource_kind='Workflow' package
 ```
 
 Direct `kubectl` remains useful for resources, but its raw Workflow status need not
@@ -413,7 +457,7 @@ container artifact crossing a nested pipeline boundary, large metadata transfer,
 actual retry attempts with pod resource requests/limits. Deliberate failures are
 asserted, not retried into success.
 
-For the deployed browser test, supply a compiled WorkflowTemplate name as the base.
+For the deployed browser test, supply an uploaded `PipelineVersion` object name as the base.
 It creates a new version with isolated cache keys rather than clearing existing
 cache data:
 
@@ -521,8 +565,9 @@ flowchart LR
   end
   subgraph After[After: native prototype]
     DSL2[KFP Python] --> Capture[Captured tasks / groups / channels]
-    Capture --> Native[WorkflowTemplate / Workflow / CronWorkflow]
-    Native --> Argo[Argo workflow-controller]
+    Capture --> Native[Compiled WorkflowSpec package]
+    Native --> API[Aggregated pipelines API: experiments, pipelines, versions in SQL]
+    API --> Argo[Argo workflow-controller: Workflow / CronWorkflow with the spec inline]
     Argo --> Pods2[Component pods + ordinary Argo executor]
     Argo --> Cache[ConfigMap memoization]
     Argo --> SQL[Argo archive / offloaded status]

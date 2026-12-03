@@ -4,11 +4,11 @@ metadata:
   labels:
     pipelines.kubeflow.org/pipeline: dir-pipeline
     pipelines.kubeflow.org/version: c2f49ecdd83a
+    pipelines.kubeflow.org/storage-state: AVAILABLE
   annotations:
     pipelines.kubeflow.org/display-name: dir-pipeline
     pipelines.kubeflow.org/description: ''
     pipelines.kubeflow.org/contract: kfp-argo/v1
-    pipelines.kubeflow.org/storage-state: AVAILABLE
     pipelines.kubeflow.org/parameter-types: '{"subdir":"String"}'
     pipelines.kubeflow.org/artifact-repository: ''
     pipelines.kubeflow.org/artifact-bucket: ''
@@ -268,8 +268,8 @@ spec:
     labels:
       pipelines.kubeflow.org/pipeline: dir-pipeline
       pipelines.kubeflow.org/version: c2f49ecdd83a
-    annotations:
       pipelines.kubeflow.org/storage-state: AVAILABLE
+    annotations:
       pipelines.kubeflow.org/artifact-repository: ''
       pipelines.kubeflow.org/artifact-bucket: ''
       pipelines.kubeflow.org/artifact-key-prefix: ''

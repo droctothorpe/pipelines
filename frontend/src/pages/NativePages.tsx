@@ -32,6 +32,7 @@ import {
   archiveRun,
   restoreRun,
   isRunArchived,
+  isExperimentArchived,
   resourceId,
   resourceMatches,
   deleteArchivedRun,
@@ -88,14 +89,8 @@ export function runRows(
   experiments: NativeResource[],
 ): NativeRow[] {
   return runs.map((run) => {
-    const version = versions.find((version) =>
-      resourceMatches(
-        version,
-        run.metadata.labels?.['pipelines.kubeflow.org/version-id'] ||
-          run.spec.workflowTemplateRef?.name ||
-          run.metadata.annotations?.['pipelines.kubeflow.org/workflow-template'],
-      ),
-    );
+    const versionId = run.metadata.labels?.['pipelines.kubeflow.org/version-id'];
+    const version = versions.find((version) => resourceMatches(version, versionId));
     const experimentName = run.metadata.labels?.[EXPERIMENT];
     const experiment = experiments.find((exp) => resourceMatches(exp, experimentName));
     const started = run.status?.startedAt || run.metadata.creationTimestamp;
@@ -129,7 +124,7 @@ export function runRows(
               pipelineHref(version),
               version.metadata.annotations?.[VERSION_NAME] || version.metadata.name,
             )
-          : run.spec.workflowTemplateRef?.name || '-',
+          : versionId || '-',
         schedule ? link(`/recurringrun/details/${enc(schedule)}`, schedule) : '-',
         formatDateString(started),
       ],
@@ -272,7 +267,7 @@ export function NativeListPage({
         ([id]) =>
           !shared ||
           pipelines.some(
-            (pipeline) => resourceId(pipeline) === id && pipeline.data?.shared === 'true',
+            (pipeline) => resourceId(pipeline) === id && pipeline.spec?.shared === true,
           ),
       )
       .map(([id, entries]) => {
@@ -319,7 +314,7 @@ export function NativeListPage({
               ? `Delete ${selected.length} pipeline(s) and ${extraVersions.length} pipeline version(s)?`
               : `Delete ${selected.length} pipeline(s)?`,
             content:
-              'Delete all selected WorkflowTemplate versions. Existing runs, archives, and artifacts will not be deleted.',
+              'Delete all selected pipeline versions. Existing runs, archives, and artifacts will not be deleted.',
             action: () =>
               complete(
                 () =>
@@ -408,7 +403,7 @@ export function NativeListPage({
         : []),
     ];
     rows = experiments
-      .filter((exp) => (exp.data?.storageState === 'ARCHIVED') === archived)
+      .filter((exp) => isExperimentArchived(exp) === archived)
       .map((exp) => ({
         id: resourceId(exp),
         name: displayName(exp),

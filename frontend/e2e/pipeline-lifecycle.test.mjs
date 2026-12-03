@@ -140,7 +140,7 @@ test(
         .locator('input[type=checkbox]')
         .check();
       const deletion = page.waitForResponse(
-        (r) => r.request().method() === 'DELETE' && r.url().includes('/configmaps/'),
+        (r) => r.request().method() === 'DELETE' && r.url().includes('/pipelines.kubeflow.org/'),
       );
       await page.getByRole('button', { name: 'Delete', exact: true }).click();
       await page.getByRole('button', { name: 'Confirm', exact: true }).click();

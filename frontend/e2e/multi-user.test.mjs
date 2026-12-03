@@ -119,7 +119,7 @@ test('a viewer sees the tenant but every mutation is refused', { timeout: 300000
     await page.getByLabel('Experiment name', { exact: false }).fill(`Viewer ${f.run_id}`);
     const refused = page.waitForResponse(
       (r) =>
-        r.request().method() === 'POST' && r.url().includes('/configmaps') && r.status() === 403,
+        r.request().method() === 'POST' && r.url().includes('/experiments') && r.status() === 403,
     );
     await page.getByRole('button', { name: 'Next', exact: true }).click();
     await refused;

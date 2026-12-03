@@ -27,7 +27,7 @@ import {
 } from 'src/components/PipelinePackage';
 import { useNativeUi } from 'src/lib/NativeUiContext';
 import { useInventory } from 'src/lib/NativeQueries';
-import { createResource, type NativeResource } from 'src/lib/ArgoResources';
+import { createResource, NATIVE_API_VERSION, type NativeResource } from 'src/lib/ArgoResources';
 import {
   displayName,
   description as resourceDescription,
@@ -104,14 +104,10 @@ export default function NativeUpload() {
       });
       if (newPipeline) {
         createdPipeline = await createResource(namespace, 'pipelines', {
-          apiVersion: 'v1',
-          kind: 'ConfigMap',
-          metadata: {
-            name: `pipeline-${crypto.randomUUID()}`,
-            namespace,
-            labels: { 'pipelines.kubeflow.org/resource': 'pipeline' },
-          },
-          data: { displayName: name.trim(), description, shared: 'true' },
+          apiVersion: NATIVE_API_VERSION,
+          kind: 'Pipeline',
+          metadata: { name: `pipeline-${crypto.randomUUID().slice(0, 12)}`, namespace },
+          spec: { displayName: name.trim(), description, shared: true },
         });
         resource.metadata.labels = {
           ...resource.metadata.labels,
@@ -119,7 +115,7 @@ export default function NativeUpload() {
         };
         resource.metadata.name = `version-${crypto.randomUUID()}`;
       }
-      const uploaded = await createResource(namespace, 'workflow-templates', resource);
+      const uploaded = await createResource(namespace, 'pipeline-versions', resource);
       createdPipeline = undefined;
       await client.invalidateQueries({ queryKey: ['native', namespace] });
       navigate(pipelineHref(uploaded));

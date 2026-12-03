@@ -1,7 +1,7 @@
 // Copyright 2026 The Kubeflow Authors
 // SPDX-License-Identifier: Apache-2.0
 import type { NativeResource } from './ArgoResources';
-import { namespaceRepositories, needsArtifactListStaging } from './NativeArtifactLists';
+import { namespaceRepositories } from './NativeArtifactLists';
 
 export const ARTIFACT_ROOT = 'pipelines.kubeflow.org/artifact-repository';
 const BUCKET = 'pipelines.kubeflow.org/artifact-bucket';
@@ -49,11 +49,9 @@ export async function bindArtifactRoot(
       [ARTIFACT_ROOT, BUCKET, PREFIX, BINDING].includes(key),
     ),
   );
-  let spec: Record<string, any> = { workflowTemplateRef: { name: version.metadata.name } };
-  if (needsArtifactListStaging(version.spec)) {
-    spec = structuredClone(version.spec || {});
-    delete spec.workflowMetadata;
-  }
+  // Versions are not cluster templates: the run carries the compiled spec inline.
+  const spec: Record<string, any> = structuredClone(version.spec || {});
+  delete spec.workflowMetadata;
   const requested = pipelineRoot?.trim() || annotations[ARTIFACT_ROOT];
   // A package without root bindings (hand-written) is submitted as it is.
   if (!requested && annotations[BINDING] !== 'v1') return { annotations, spec };

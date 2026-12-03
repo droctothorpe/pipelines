@@ -43,7 +43,6 @@ export interface ArgoWorkflow {
   };
   spec: {
     arguments?: { parameters?: Array<{ name: string; value?: string }> };
-    workflowTemplateRef?: { name: string };
     serviceAccountName?: string;
     shutdown?: string;
     [key: string]: unknown;

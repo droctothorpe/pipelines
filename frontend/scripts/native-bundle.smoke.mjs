@@ -129,10 +129,7 @@ async function mount(browser, entry, inventory = {}, authMode = 'token') {
       body = {
         items: (inventory.runs || []).map((run) => ({
           metadata: { resourceVersion: '1', ...run.metadata },
-          spec: {
-            shutdown: run.spec?.shutdown,
-            workflowTemplateRef: run.spec?.workflowTemplateRef,
-          },
+          spec: { shutdown: run.spec?.shutdown },
           status: {
             phase: run.status?.phase,
             startedAt: run.status?.startedAt,
@@ -141,7 +138,7 @@ async function mount(browser, entry, inventory = {}, authMode = 'token') {
           },
         })),
       };
-    } else if (url.pathname.endsWith('/workflow-templates/team'))
+    } else if (url.pathname.endsWith('/namespaces/team/pipelineversions'))
       body = { items: inventory.versions || [] };
     else if (url.pathname.endsWith('/log'))
       return route.fulfill({
@@ -276,7 +273,11 @@ test(
         await page.locator('#runsBtn').click();
         await page.getByText('No available runs found.', { exact: true }).waitFor();
         assert.ok(
-          requests.some((path) => path.startsWith('/kubernetes/api/v1/namespaces/team/configmaps')),
+          requests.some((path) =>
+            path.startsWith(
+              '/kubernetes/apis/pipelines.kubeflow.org/v1alpha1/namespaces/team/experiments',
+            ),
+          ),
         );
         const stored = await page.evaluate(() => JSON.stringify([localStorage, sessionStorage]));
         assert.ok(!stored.includes(token), 'A bearer token was persisted');
@@ -403,22 +404,21 @@ test(
   'production experiment archival refreshes children without stopping runs',
   { timeout: 60000 },
   async () => {
-    const resource = 'pipelines.kubeflow.org/resource';
     const experimentLabel = 'pipelines.kubeflow.org/experiment';
-    const maps = new Map([
+    // Experiments live in the aggregated API; archival derives to their runs.
+    const experiments = new Map([
       [
         'experiment-map',
         {
-          apiVersion: 'v1',
-          kind: 'ConfigMap',
+          apiVersion: 'pipelines.kubeflow.org/v1alpha1',
+          kind: 'Experiment',
           metadata: {
             name: 'experiment-map',
             uid: 'experiment-id',
             namespace: 'team',
             resourceVersion: '1',
-            labels: { [resource]: 'experiment' },
           },
-          data: {
+          spec: {
             displayName: 'Archive verification',
             description: 'Owned test fixture; no real cluster requests.',
             storageState: 'AVAILABLE',
@@ -479,33 +479,18 @@ test(
             };
             return json(schedule);
           }
-          const root = '/kubernetes/api/v1/namespaces/team/configmaps';
-          if (path === root) {
-            if (method === 'POST') {
-              const body = request.postDataJSON();
-              body.metadata.uid = 'state-id';
-              body.metadata.resourceVersion = '1';
-              maps.set(body.metadata.name, body);
-              return json(body, 201);
-            }
-            const selector = url.searchParams.get('labelSelector') || '';
-            const [key, value] = selector.split('=');
-            return json({
-              items: [...maps.values()].filter(
-                (item) => !selector || item.metadata.labels?.[key] === value,
-              ),
-            });
-          }
+          const root = '/kubernetes/apis/pipelines.kubeflow.org/v1alpha1/namespaces/team/experiments';
+          if (path === root) return json({ items: [...experiments.values()] });
           if (path.startsWith(root + '/')) {
             const name = decodeURIComponent(path.slice(root.length + 1));
-            const stored = maps.get(name);
+            const stored = experiments.get(name);
             if (!stored) return json({}, 404);
             if (method === 'PUT') {
               const body = request.postDataJSON();
               assert.equal(body.metadata.uid, stored.metadata.uid);
               assert.equal(body.metadata.resourceVersion, stored.metadata.resourceVersion);
               body.metadata.resourceVersion = String(Number(body.metadata.resourceVersion) + 1);
-              maps.set(name, body);
+              experiments.set(name, body);
               return json(body);
             }
             return json(stored);
@@ -542,8 +527,9 @@ test(
       await page.getByRole('button', { name: 'Restore', exact: true }).waitFor();
       await page.getByText('0 active', { exact: true }).waitFor();
       await page.getByRole('link', { name: 'training-run', exact: true }).waitFor();
-      assert.equal(maps.get('experiment-map').data.storageState, 'ARCHIVED');
-      assert.equal(maps.get('run-run-id').data.storageState, 'ARCHIVED');
+      assert.equal(experiments.get('experiment-map').spec.storageState, 'ARCHIVED');
+      // Nothing is written to the run: its state derives from the experiment.
+      assert.ok(!writes.some(({ path }) => path.includes('/runstoragestates')));
       assert.equal(schedule.spec.suspend, true);
       assert.equal(run.status.phase, 'Running');
       assert.equal(run.spec.shutdown, undefined);
@@ -573,16 +559,19 @@ test(
       await page.getByRole('link', { name: 'Archive verification', exact: true }).click();
       await page.locator('#archiveBtn').click();
       await page
-        .getByText('Its runs stay archived and recurring runs stay disabled.', { exact: false })
+        .getByText('Its runs become visible again; recurring runs stay disabled.', {
+          exact: false,
+        })
         .waitFor();
       await page.getByRole('button', { name: 'Confirm', exact: true }).click();
       await page.getByRole('button', { name: 'Archive', exact: true }).waitFor();
-      await page.getByText('No available runs found.', { exact: true }).waitFor();
-      assert.equal(maps.get('run-run-id').data.storageState, 'ARCHIVED');
+      // Restoring the experiment restores its runs; the schedule stays suspended.
+      await page.getByRole('link', { name: 'training-run', exact: true }).waitFor();
+      assert.equal(experiments.get('experiment-map').spec.storageState, 'AVAILABLE');
       assert.equal(schedule.spec.suspend, true);
       await page.getByRole('button', { name: 'Archived', exact: true }).click();
       await page.locator('#refreshBtn').click();
-      await page.getByRole('link', { name: 'training-run', exact: true }).waitFor();
+      await page.getByText('No archived runs found.', { exact: true }).waitFor();
       assert.ok(
         !writes.some(({ method, path }) => method === 'DELETE' || path.endsWith('/terminate')),
       );

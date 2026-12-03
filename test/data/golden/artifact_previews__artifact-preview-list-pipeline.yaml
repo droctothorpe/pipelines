@@ -4,6 +4,7 @@ metadata:
   labels:
     pipelines.kubeflow.org/pipeline: artifact-preview-lists
     pipelines.kubeflow.org/version: 2badc0132c4c
+    pipelines.kubeflow.org/storage-state: AVAILABLE
   annotations:
     pipelines.kubeflow.org/display-name: artifact-preview-lists
     pipelines.kubeflow.org/description: 'Collect artifact references while retaining
@@ -11,7 +12,6 @@ metadata:
 
       preview.'
     pipelines.kubeflow.org/contract: kfp-argo/v1
-    pipelines.kubeflow.org/storage-state: AVAILABLE
     pipelines.kubeflow.org/parameter-types: '{}'
     pipelines.kubeflow.org/artifact-repository: ''
     pipelines.kubeflow.org/artifact-bucket: ''
@@ -275,8 +275,8 @@ spec:
     labels:
       pipelines.kubeflow.org/pipeline: artifact-preview-lists
       pipelines.kubeflow.org/version: 2badc0132c4c
-    annotations:
       pipelines.kubeflow.org/storage-state: AVAILABLE
+    annotations:
       pipelines.kubeflow.org/artifact-repository: ''
       pipelines.kubeflow.org/artifact-bucket: ''
       pipelines.kubeflow.org/artifact-key-prefix: ''

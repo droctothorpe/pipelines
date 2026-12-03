@@ -59,8 +59,8 @@ const version = (
     artifacts?: Array<{ name: string; type: string; optional?: boolean }>;
   } = {},
 ) => ({
-  apiVersion: 'argoproj.io/v1alpha1',
-  kind: 'WorkflowTemplate',
+  apiVersion: 'pipelines.kubeflow.org/v1alpha1',
+  kind: 'PipelineVersion',
   metadata: {
     name,
     uid: `uid-${name}`,
@@ -125,13 +125,18 @@ const nullable = version('nullable-v1', 'pipe-3', '2026-11-11T10:00:00Z', {
   parameters: [{ name: 'note', value: 'null' }],
   types: { note: 'NullableString' },
 });
-const configMap = (name: string, uid: string, displayName: string) => ({
-  apiVersion: 'v1',
-  kind: 'ConfigMap',
+const record = (
+  kind: 'Experiment' | 'Pipeline',
+  name: string,
+  uid: string,
+  displayName: string,
+) => ({
+  apiVersion: 'pipelines.kubeflow.org/v1alpha1',
+  kind,
   metadata: { name, uid, namespace: 'team', creationTimestamp: '2026-11-01T10:00:00Z' },
-  data: { displayName, description: `${displayName} description` },
+  spec: { displayName, description: `${displayName} description` },
 });
-const training = configMap('experiment-a', 'exp-id', 'Training');
+const training = record('Experiment', 'experiment-a', 'exp-id', 'Training');
 const clonedRun = {
   metadata: {
     name: 'trainer-v2-abc',
@@ -207,10 +212,10 @@ function setup(
     schedules: query([]),
     versions: query([trainer, trainerOld, plain, nullable, arty]),
     pipelines: query([
-      configMap('pipe', 'pipe-1', 'Trainer'),
-      configMap('plain', 'pipe-2', 'Plain'),
-      configMap('nullable', 'pipe-3', 'Nullable'),
-      configMap('arty', 'pipe-4', 'Arty'),
+      record('Pipeline', 'pipe', 'pipe-1', 'Trainer'),
+      record('Pipeline', 'plain', 'pipe-2', 'Plain'),
+      record('Pipeline', 'nullable', 'pipe-3', 'Nullable'),
+      record('Pipeline', 'arty', 'pipe-4', 'Arty'),
     ]),
     ...Object.fromEntries(Object.entries(inventory).map(([key, data]) => [key, query(data)])),
   };
@@ -350,7 +355,9 @@ describe('new run form', () => {
   });
 
   it('chooses an experiment and offers to create one from the dialog', async () => {
-    setup('/runs/new', { experiments: [training, configMap('b', 'exp-b', 'Benchmarks')] });
+    setup('/runs/new', {
+      experiments: [training, record('Experiment', 'b', 'exp-b', 'Benchmarks')],
+    });
     await click(chooser(2));
     const dialog = screen.getByRole('dialog');
     expect(within(dialog).getByText('Choose an experiment')).toBeVisible();
@@ -412,7 +419,7 @@ describe('new run form', () => {
 
   it('falls back to the existing Default experiment when none is chosen', async () => {
     setup('/runs/new?pipelineVersionId=plain-v1', {
-      experiments: [training, configMap('default-cm', 'default-id', 'Default')],
+      experiments: [training, record('Experiment', 'default-cm', 'default-id', 'Default')],
     });
     expect(field('Experiment').value).toBe('');
     await click(start());
@@ -427,7 +434,8 @@ describe('new run form', () => {
     await waitFor(() => expect(vi.mocked(submitRun)).toHaveBeenCalled());
     const [, kind, created] = vi.mocked(createResource).mock.calls[0];
     expect(kind).toBe('experiments');
-    expect(created.data?.displayName).toBe('Default');
+    expect(created.kind).toBe('Experiment');
+    expect(created.spec?.displayName).toBe('Default');
     expect(vi.mocked(submitRun).mock.calls[0][3]).toBe(`uid-${created.metadata.name}`);
   });
 
@@ -624,7 +632,7 @@ describe('new experiment form', () => {
     expect(location()).toBe('/experiments');
   });
 
-  it('creates the experiment ConfigMap and continues to the first run', async () => {
+  it('creates the experiment through the aggregated API and continues to the first run', async () => {
     setup('/experiments/new?pipelineId=pipe-1');
     fireEvent.change(field('Experiment name'), { target: { value: ' Benchmarks ' } });
     fireEvent.change(field('Description'), { target: { value: 'weekly' } });
@@ -633,8 +641,10 @@ describe('new experiment form', () => {
     const [namespace, kind, resource] = vi.mocked(createResource).mock.calls[0];
     expect(namespace).toBe('team');
     expect(kind).toBe('experiments');
-    expect(resource.metadata.labels).toEqual({ 'pipelines.kubeflow.org/resource': 'experiment' });
-    expect(resource.data).toEqual({
+    expect(resource.apiVersion).toBe('pipelines.kubeflow.org/v1alpha1');
+    expect(resource.kind).toBe('Experiment');
+    expect(resource.metadata.name).toMatch(/^experiment-[0-9a-f-]{12}$/);
+    expect(resource.spec).toEqual({
       displayName: 'Benchmarks',
       description: 'weekly',
       storageState: 'AVAILABLE',

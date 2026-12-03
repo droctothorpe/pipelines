@@ -4,11 +4,11 @@ metadata:
   labels:
     pipelines.kubeflow.org/pipeline: kubernetes-pvc-basic
     pipelines.kubeflow.org/version: 44398ed2ec80
+    pipelines.kubeflow.org/storage-state: AVAILABLE
   annotations:
     pipelines.kubeflow.org/display-name: kubernetes-pvc-basic
     pipelines.kubeflow.org/description: A Basic Example on Kubernetes PVC Usage.
     pipelines.kubeflow.org/contract: kfp-argo/v1
-    pipelines.kubeflow.org/storage-state: AVAILABLE
     pipelines.kubeflow.org/parameter-types: '{}'
     pipelines.kubeflow.org/artifact-repository: ''
     pipelines.kubeflow.org/artifact-bucket: ''
@@ -423,8 +423,8 @@ spec:
     labels:
       pipelines.kubeflow.org/pipeline: kubernetes-pvc-basic
       pipelines.kubeflow.org/version: 44398ed2ec80
-    annotations:
       pipelines.kubeflow.org/storage-state: AVAILABLE
+    annotations:
       pipelines.kubeflow.org/artifact-repository: ''
       pipelines.kubeflow.org/artifact-bucket: ''
       pipelines.kubeflow.org/artifact-key-prefix: ''

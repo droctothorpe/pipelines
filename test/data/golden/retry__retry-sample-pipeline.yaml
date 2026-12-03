@@ -4,12 +4,12 @@ metadata:
   labels:
     pipelines.kubeflow.org/pipeline: retry-random-failures
     pipelines.kubeflow.org/version: 9e89744e2897
+    pipelines.kubeflow.org/storage-state: AVAILABLE
   annotations:
     pipelines.kubeflow.org/display-name: retry-random-failures
     pipelines.kubeflow.org/description: The pipeline includes two steps which fail
       randomly. It shows how to use PipelineTask.set_retry(...).
     pipelines.kubeflow.org/contract: kfp-argo/v1
-    pipelines.kubeflow.org/storage-state: AVAILABLE
     pipelines.kubeflow.org/parameter-types: '{}'
     pipelines.kubeflow.org/artifact-repository: ''
     pipelines.kubeflow.org/artifact-bucket: ''
@@ -219,8 +219,8 @@ spec:
     labels:
       pipelines.kubeflow.org/pipeline: retry-random-failures
       pipelines.kubeflow.org/version: 9e89744e2897
-    annotations:
       pipelines.kubeflow.org/storage-state: AVAILABLE
+    annotations:
       pipelines.kubeflow.org/artifact-repository: ''
       pipelines.kubeflow.org/artifact-bucket: ''
       pipelines.kubeflow.org/artifact-key-prefix: ''

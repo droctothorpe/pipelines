@@ -4,11 +4,11 @@ metadata:
   labels:
     pipelines.kubeflow.org/pipeline: pipeline-with-resource-spec
     pipelines.kubeflow.org/version: 0d364d40e7f2
+    pipelines.kubeflow.org/storage-state: AVAILABLE
   annotations:
     pipelines.kubeflow.org/display-name: pipeline-with-resource-spec
     pipelines.kubeflow.org/description: A pipeline with resource specification.
     pipelines.kubeflow.org/contract: kfp-argo/v1
-    pipelines.kubeflow.org/storage-state: AVAILABLE
     pipelines.kubeflow.org/parameter-types: '{"n":"Integer"}'
     pipelines.kubeflow.org/artifact-repository: ''
     pipelines.kubeflow.org/artifact-bucket: ''
@@ -136,8 +136,8 @@ spec:
     labels:
       pipelines.kubeflow.org/pipeline: pipeline-with-resource-spec
       pipelines.kubeflow.org/version: 0d364d40e7f2
-    annotations:
       pipelines.kubeflow.org/storage-state: AVAILABLE
+    annotations:
       pipelines.kubeflow.org/artifact-repository: ''
       pipelines.kubeflow.org/artifact-bucket: ''
       pipelines.kubeflow.org/artifact-key-prefix: ''

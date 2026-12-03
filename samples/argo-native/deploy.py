@@ -1,6 +1,7 @@
 # Copyright 2026 The Kubeflow Authors
 # SPDX-License-Identifier: Apache-2.0
-"""Emit the native deployment: Argo, persistent archive/artifacts and static UI.
+"""Emit the native deployment: Argo, persistent archive/artifacts, static UI and
+the aggregated pipelines API (experiments, pipelines and versions in SQL).
 
 Uses upstream quick-start development credentials. Bind port-forwards to loopback;
 only multi-user mode behind an authenticating gateway is a multi-tenant installation.
@@ -174,6 +175,281 @@ def repository_data(configmap, namespace, multi_user):
 MLFLOW_IMAGE = 'ghcr.io/mlflow/mlflow:v3.13.0'
 MLFLOW_PORT = 5000
 
+API_GROUP = 'pipelines.kubeflow.org'
+API_VERSION = 'v1alpha1'
+API_NAME = 'kfp-apiserver'
+API_PORT = 8443
+
+
+def tls_assets(namespace, days=3650):
+    """A private CA and the server certificate the aggregator verifies against
+    it, for the API's in-cluster Service name."""
+    import datetime
+    import ipaddress
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+
+    now = datetime.datetime.now(datetime.timezone.utc)
+
+    def certificate(subject, issuer, key, signer, extensions):
+        builder = (
+            x509.CertificateBuilder()
+            .subject_name(subject)
+            .issuer_name(issuer)
+            .public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - datetime.timedelta(minutes=5))
+            .not_valid_after(now + datetime.timedelta(days=days))
+        )
+        for extension, critical in extensions:
+            builder = builder.add_extension(extension, critical)
+        return builder.sign(signer, hashes.SHA256())
+
+    ca_key = ec.generate_private_key(ec.SECP256R1())
+    ca_name = x509.Name(
+        [x509.NameAttribute(NameOID.COMMON_NAME, f'{API_NAME}-ca')]
+    )
+    ca = certificate(
+        ca_name,
+        ca_name,
+        ca_key,
+        ca_key,
+        [
+            (x509.BasicConstraints(ca=True, path_length=0), True),
+            (
+                x509.KeyUsage(
+                    digital_signature=True,
+                    key_cert_sign=True,
+                    crl_sign=True,
+                    content_commitment=False,
+                    key_encipherment=False,
+                    data_encipherment=False,
+                    key_agreement=False,
+                    encipher_only=False,
+                    decipher_only=False,
+                ),
+                True,
+            ),
+        ],
+    )
+    key = ec.generate_private_key(ec.SECP256R1())
+    service = f'{API_NAME}.{namespace}.svc'
+    leaf = certificate(
+        x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, service)]),
+        ca_name,
+        key,
+        ca_key,
+        [
+            (
+                x509.SubjectAlternativeName(
+                    [
+                        x509.DNSName(service),
+                        x509.DNSName(service + '.cluster.local'),
+                        x509.DNSName(f'{API_NAME}.{namespace}'),
+                        x509.DNSName(API_NAME),
+                        x509.DNSName('localhost'),
+                        x509.IPAddress(ipaddress.ip_address('127.0.0.1')),
+                    ]
+                ),
+                False,
+            ),
+            (x509.BasicConstraints(ca=False, path_length=None), True),
+            (
+                x509.ExtendedKeyUsage([x509.ExtendedKeyUsageOID.SERVER_AUTH]),
+                False,
+            ),
+        ],
+    )
+    pem = serialization.Encoding.PEM
+    return (
+        ca.public_bytes(pem).decode(),
+        leaf.public_bytes(pem).decode(),
+        key.private_bytes(
+            pem,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        ).decode(),
+    )
+
+
+def apiserver_resources(namespace, api_image, database_url=None, tls=None):
+    """The aggregated ``pipelines.kubeflow.org`` API: experiments, pipelines
+    and pipeline versions persisted in the archive's database, registered with
+    the kube-apiserver through an APIService so clients reach it with their
+    Kubernetes credentials and RBAC."""
+    import base64
+    import hashlib
+
+    ca, certificate, key = tls or tls_assets(namespace)
+    database_url = (
+        database_url
+        or 'postgresql://$(KFP_DB_USER):$(KFP_DB_PASSWORD)@postgres:5432/postgres'
+    )
+    secret_env = [
+        {
+            'name': f'KFP_DB_{key_name.upper()}',
+            'valueFrom': {
+                'secretKeyRef': {
+                    'name': 'argo-postgres-config',
+                    'key': key_name,
+                }
+            },
+        }
+        for key_name in ('username', 'password')
+    ]
+    secret_env[0]['name'] = 'KFP_DB_USER'
+    return [
+        {
+            'apiVersion': 'v1',
+            'kind': 'ServiceAccount',
+            'metadata': {'name': API_NAME, 'namespace': namespace},
+        },
+        cluster_role(
+            f'{API_NAME}-{namespace}',
+            [
+                {
+                    # The front-proxy CA the aggregator signs its client
+                    # certificate with, published in kube-system.
+                    'apiGroups': [''],
+                    'resources': ['configmaps'],
+                    'resourceNames': ['extension-apiserver-authentication'],
+                    'verbs': ['get'],
+                },
+                {
+                    # Run storage state on a workflow still in etcd.
+                    'apiGroups': ['argoproj.io'],
+                    'resources': ['workflows'],
+                    'verbs': ['get', 'patch'],
+                },
+            ],
+        ),
+        {
+            'apiVersion': 'rbac.authorization.k8s.io/v1',
+            'kind': 'ClusterRoleBinding',
+            'metadata': {'name': f'{API_NAME}-{namespace}'},
+            'roleRef': {
+                'apiGroup': 'rbac.authorization.k8s.io',
+                'kind': 'ClusterRole',
+                'name': f'{API_NAME}-{namespace}',
+            },
+            'subjects': [
+                {
+                    'kind': 'ServiceAccount',
+                    'name': API_NAME,
+                    'namespace': namespace,
+                }
+            ],
+        },
+        {
+            'apiVersion': 'v1',
+            'kind': 'Secret',
+            'metadata': {'name': f'{API_NAME}-tls', 'namespace': namespace},
+            'type': 'kubernetes.io/tls',
+            'stringData': {
+                'tls.crt': certificate,
+                'tls.key': key,
+                'ca.crt': ca,
+            },
+        },
+        {
+            'apiVersion': 'apps/v1',
+            'kind': 'Deployment',
+            'metadata': {'name': API_NAME, 'namespace': namespace},
+            'spec': {
+                'selector': {'matchLabels': {'app': API_NAME}},
+                'template': {
+                    'metadata': {
+                        'labels': {'app': API_NAME},
+                        # A new certificate must reach the pod with the
+                        # APIService's new bundle.
+                        'annotations': {
+                            'pipelines.kubeflow.org/tls-hash': hashlib.sha256(
+                                certificate.encode()
+                            ).hexdigest()[:16]
+                        },
+                    },
+                    'spec': {
+                        'serviceAccountName': API_NAME,
+                        'containers': [
+                            {
+                                'name': 'api',
+                                'image': api_image,
+                                'imagePullPolicy': 'IfNotPresent',
+                                'ports': [{'containerPort': API_PORT}],
+                                'env': secret_env
+                                + [
+                                    {
+                                        'name': 'KFP_DB_URL',
+                                        'value': database_url,
+                                    },
+                                    {
+                                        'name': 'KFP_API_TLS_CERT',
+                                        'value': '/tls/tls.crt',
+                                    },
+                                    {
+                                        'name': 'KFP_API_TLS_KEY',
+                                        'value': '/tls/tls.key',
+                                    },
+                                    {
+                                        'name': 'KFP_API_CLIENT_CA_FROM_CLUSTER',
+                                        'value': 'true',
+                                    },
+                                ],
+                                'readinessProbe': {
+                                    'tcpSocket': {'port': API_PORT}
+                                },
+                                'volumeMounts': [
+                                    {
+                                        'name': 'tls',
+                                        'mountPath': '/tls',
+                                        'readOnly': True,
+                                    }
+                                ],
+                            }
+                        ],
+                        'volumes': [
+                            {
+                                'name': 'tls',
+                                'secret': {'secretName': f'{API_NAME}-tls'},
+                            }
+                        ],
+                    },
+                },
+            },
+        },
+        {
+            'apiVersion': 'v1',
+            'kind': 'Service',
+            'metadata': {'name': API_NAME, 'namespace': namespace},
+            'spec': {
+                'selector': {'app': API_NAME},
+                'ports': [
+                    {'name': 'https', 'port': 443, 'targetPort': API_PORT}
+                ],
+            },
+        },
+        {
+            'apiVersion': 'apiregistration.k8s.io/v1',
+            'kind': 'APIService',
+            'metadata': {'name': f'{API_VERSION}.{API_GROUP}'},
+            'spec': {
+                'group': API_GROUP,
+                'version': API_VERSION,
+                'service': {
+                    'name': API_NAME,
+                    'namespace': namespace,
+                    'port': 443,
+                },
+                'caBundle': base64.b64encode(ca.encode()).decode(),
+                'groupPriorityMinimum': 1000,
+                'versionPriority': 15,
+            },
+        },
+    ]
+
 
 def plugin_templates(namespace):
     """The ``kfp-plugins`` WorkflowTemplate every pipeline namespace needs for
@@ -186,8 +462,11 @@ def plugin_templates(namespace):
 def mlflow_resources(namespace, kfp_base_url=''):
     """A single-node MLflow tracking server for the deployment plus the
     namespace's ``kfp-launcher`` ConfigMap pointing the plugin at it, the
-    counterpart of stock's ``plugins.mlflow`` API-server configuration. No
-    auth and an emptyDir store: a test and demo setting, not production."""
+    counterpart of stock's ``plugins.mlflow`` API-server configuration.
+
+    No
+    auth and an emptyDir store: a test and demo setting, not production.
+    """
     settings = {'authType': 'none', 'injectUserEnvVars': True}
     if kfp_base_url:
         settings['kfpBaseURL'] = kfp_base_url
@@ -317,6 +596,9 @@ def resources(
     gateway=None,
     ingress_principal=DEFAULT_INGRESS_PRINCIPAL,
     mlflow=False,
+    api_image='kfp-apiserver:dev',
+    api_database_url=None,
+    tls=None,
 ):
     if auth_mode not in AUTH_MODES:
         raise ValueError(
@@ -501,7 +783,11 @@ def resources(
                             'app': 'kfp-argo-ui',
                             # The AuthorizationPolicy admitting only the
                             # gateway is enforced by this pod's sidecar.
-                            **({'sidecar.istio.io/inject': 'true'} if gateway else {}),
+                            **(
+                                {'sidecar.istio.io/inject': 'true'}
+                                if gateway
+                                else {}
+                            ),
                         }
                     },
                     'spec': {
@@ -552,6 +838,9 @@ def resources(
         }
     )
     result.append(plugin_templates(namespace))
+    result.extend(
+        apiserver_resources(namespace, api_image, api_database_url, tls)
+    )
     if mlflow:
         result.extend(mlflow_resources(namespace))
     return result
@@ -561,6 +850,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--namespace', default='kfp-argo')
     parser.add_argument('--ui-image', default='kfp-argo-ui:dev')
+    parser.add_argument('--api-image', default='kfp-apiserver:dev')
+    parser.add_argument(
+        '--api-database-url',
+        help='where the pipelines API keeps its tables; the default is the '
+        "archive's quick-start PostgreSQL through the argo-postgres-config "
+        'Secret (postgresql://..., mysql://...)',
+    )
     parser.add_argument(
         '--auth-mode',
         choices=AUTH_MODES,
@@ -619,6 +915,8 @@ def main():
             args.istio_gateway,
             args.ingress_principal,
             args.mlflow,
+            args.api_image,
+            args.api_database_url,
         )
     print(yaml.safe_dump_all(emitted, sort_keys=False))
 

@@ -97,7 +97,10 @@ metadata:
   name: argo-ui-read
 rules:
   - apiGroups: [argoproj.io]
-    resources: [workflows, workflowtemplates, cronworkflows]
+    resources: [workflows, cronworkflows]
+    verbs: [get, list, watch]
+  - apiGroups: [pipelines.kubeflow.org]
+    resources: [experiments, pipelines, pipelineversions]
     verbs: [get, list, watch]
   - apiGroups: ['']
     resources: [pods, pods/log, configmaps]
@@ -129,9 +132,13 @@ rules:
   - apiGroups: [argoproj.io]
     resources: [workflows, cronworkflows]
     verbs: [create, update, patch, delete]
-  - apiGroups: [argoproj.io]
-    resources: [workflowtemplates]
-    verbs: [create, delete]
+  - apiGroups: [pipelines.kubeflow.org]
+    resources: [experiments, pipelines, pipelineversions]
+    verbs: [create, update, patch, delete]
+  # Archiving or restoring one run: the API server writes the workflow label.
+  - apiGroups: [pipelines.kubeflow.org]
+    resources: [runstoragestates]
+    verbs: [create]
   - apiGroups: ['']
     resources: [configmaps]
     verbs: [create, update, delete]

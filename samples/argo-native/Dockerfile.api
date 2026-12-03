@@ -1,0 +1,8 @@
+FROM python:3.11-slim
+# The aggregated pipelines API: stdlib HTTP over the SQL drivers for the two
+# databases a cluster runs Argo's archive on.
+RUN pip install --no-cache-dir 'psycopg[binary]==3.3.9' 'PyMySQL==1.2.4'
+COPY samples/argo-native/apiserver /app/apiserver
+WORKDIR /app
+USER 65532
+ENTRYPOINT ["python", "-m", "apiserver"]

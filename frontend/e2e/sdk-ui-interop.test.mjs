@@ -105,7 +105,7 @@ test(
       await page.getByRole('link', { name: f.run_name, exact: true }).waitFor();
       await page.locator(`[data-row-id="${f.run_id}"] input[type=checkbox]`).check();
       const restored = page.waitForResponse(
-        (r) => r.request().method() === 'PUT' && r.url().includes('/configmaps/run-'),
+        (r) => r.request().method() === 'POST' && r.url().includes('/runstoragestates'),
       );
       await page.getByRole('button', { name: 'Restore', exact: true }).click();
       assert.ok((await restored).ok());

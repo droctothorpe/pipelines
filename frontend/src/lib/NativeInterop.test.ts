@@ -10,33 +10,27 @@ const run: ArgoWorkflow = {
     namespace: 'team',
     uid: 'run-uid',
     resourceVersion: '1',
-    annotations: { 'pipelines.kubeflow.org/storage-state': 'AVAILABLE' },
+    labels: { 'pipelines.kubeflow.org/storage-state': 'AVAILABLE' },
   },
   spec: {},
   status: { phase: 'Succeeded' },
 };
 afterEach(() => vi.unstubAllGlobals());
 describe('SDK/UI shared resource semantics', () => {
-  it('uses SDK archive flags rather than treating SQL persistence as user archival', async () => {
+  it('uses the SDK storage-state label rather than treating SQL persistence as user archival', async () => {
+    const archived = {
+      ...run,
+      metadata: {
+        ...run.metadata,
+        labels: { 'pipelines.kubeflow.org/storage-state': 'ARCHIVED' },
+      },
+    };
     vi.stubGlobal(
       'fetch',
       vi.fn(
         async (path: string) =>
           new Response(
-            JSON.stringify(
-              path.includes('/configmaps')
-                ? {
-                    items: [
-                      {
-                        metadata: { name: 'run-run-uid' },
-                        data: { runId: 'run-uid', storageState: 'ARCHIVED' },
-                      },
-                    ],
-                  }
-                : path.includes('/kubernetes/apis/')
-                  ? { items: [run] }
-                  : { items: [run] },
-            ),
+            JSON.stringify(path.includes('/experiments') ? { items: [] } : { items: [archived] }),
           ),
       ),
     );
@@ -59,7 +53,7 @@ describe('SDK/UI shared resource semantics', () => {
     );
     expect((await listUiRuns('team'))[0]).toMatchObject({ live: false, storageState: 'AVAILABLE' });
   });
-  it('archives by writing a run-state ConfigMap, never by deleting the workflow', async () => {
+  it('archives through the API server, which labels the run where it lives, never by deleting the workflow', async () => {
     const requests: Array<{ path: string; init?: RequestInit }> = [];
     vi.stubGlobal(
       'fetch',
@@ -70,11 +64,17 @@ describe('SDK/UI shared resource semantics', () => {
     );
     await archiveRun(run);
     expect(requests.some((request) => request.init?.method === 'DELETE')).toBe(false);
-    const request = requests.find((request) => request.init?.method === 'POST')!;
-    expect(request.path).toBe('/kubernetes/api/v1/namespaces/team/configmaps');
-    expect(JSON.parse(String(request.init?.body))).toMatchObject({
-      kind: 'ConfigMap',
-      data: { runId: 'run-uid', storageState: 'ARCHIVED' },
+    expect(requests).toHaveLength(1);
+    const [request] = requests;
+    expect(request.init?.method).toBe('POST');
+    expect(request.path).toBe(
+      '/kubernetes/apis/pipelines.kubeflow.org/v1alpha1/namespaces/team/runstoragestates',
+    );
+    expect(JSON.parse(String(request.init?.body))).toEqual({
+      apiVersion: 'pipelines.kubeflow.org/v1alpha1',
+      kind: 'RunStorageState',
+      metadata: { name: 'run-uid', namespace: 'team' },
+      spec: { storageState: 'ARCHIVED', workflowName: 'sdk-run' },
     });
   });
 });

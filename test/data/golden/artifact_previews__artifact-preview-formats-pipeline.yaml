@@ -4,6 +4,7 @@ metadata:
   labels:
     pipelines.kubeflow.org/pipeline: artifact-preview-formats
     pipelines.kubeflow.org/version: 5f7942640ea3
+    pipelines.kubeflow.org/storage-state: AVAILABLE
   annotations:
     pipelines.kubeflow.org/display-name: artifact-preview-formats
     pipelines.kubeflow.org/description: 'Exercise file formats and per-member previews
@@ -11,7 +12,6 @@ metadata:
 
       tasks.'
     pipelines.kubeflow.org/contract: kfp-argo/v1
-    pipelines.kubeflow.org/storage-state: AVAILABLE
     pipelines.kubeflow.org/parameter-types: '{}'
     pipelines.kubeflow.org/artifact-repository: ''
     pipelines.kubeflow.org/artifact-bucket: ''
@@ -602,8 +602,8 @@ spec:
     labels:
       pipelines.kubeflow.org/pipeline: artifact-preview-formats
       pipelines.kubeflow.org/version: 5f7942640ea3
-    annotations:
       pipelines.kubeflow.org/storage-state: AVAILABLE
+    annotations:
       pipelines.kubeflow.org/artifact-repository: ''
       pipelines.kubeflow.org/artifact-bucket: ''
       pipelines.kubeflow.org/artifact-key-prefix: ''

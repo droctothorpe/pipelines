@@ -42,10 +42,10 @@ function setup(storageState = 'AVAILABLE') {
   mocks.inventory = {
     experiments: query([
       {
-        apiVersion: 'v1',
-        kind: 'ConfigMap',
+        apiVersion: 'pipelines.kubeflow.org/v1alpha1',
+        kind: 'Experiment',
         metadata: { name: 'experiment', uid: 'exp-id', namespace: 'team', resourceVersion: '1' },
-        data: { displayName: 'Training', storageState },
+        spec: { displayName: 'Training', storageState },
       },
     ]),
     runs: query([]),

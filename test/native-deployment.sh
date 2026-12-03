@@ -24,6 +24,8 @@ cleanup() {
     echo "::group::Cluster diagnostics"
     kubectl --context "$context" -n "$namespace" get pods,workflows,events || true
     kubectl --context "$context" -n "$namespace" logs deployment/workflow-controller --tail=100 || true
+    kubectl --context "$context" get apiservice v1alpha1.pipelines.kubeflow.org -o yaml || true
+    kubectl --context "$context" -n "$namespace" logs deployment/kfp-apiserver --tail=100 || true
     if [[ "${KFP_TEST_ISTIO:-}" == "true" ]]; then
       kubectl --context "$context" -n istio-system get pods || true
       kubectl --context "$context" -n kubeflow get pods,profiles.kubeflow.org || true
@@ -40,11 +42,13 @@ uv build --package kfp --wheel
 npm --prefix frontend run build
 docker build -f samples/argo-native/Dockerfile -t kfp-argo-demo:dev .
 docker build -f samples/argo-native/Dockerfile.ui -t kfp-argo-ui:test .
+docker build -f samples/argo-native/Dockerfile.api -t kfp-apiserver:test .
 uv run python samples/argo-native/compile_demo.py --output /tmp/native-version.yaml
 image_digest=$(docker image inspect kfp-argo-demo:dev --format '{{.Id}}')
 image="kfp-argo-demo:kfp-${image_digest#sha256:}"
-kind load docker-image --name "$cluster" "$image" kfp-argo-ui:test
-uv run python samples/argo-native/deploy.py --namespace "$namespace" --ui-image kfp-argo-ui:test > /tmp/native-install.yaml
+kind load docker-image --name "$cluster" "$image" kfp-argo-ui:test kfp-apiserver:test
+deploy_args=(--namespace "$namespace" --ui-image kfp-argo-ui:test --api-image kfp-apiserver:test)
+uv run python samples/argo-native/deploy.py "${deploy_args[@]}" > /tmp/native-install.yaml
 # The bundle carries Argo's CRDs and a WorkflowTemplate (the plugin hooks); one
 # apply cannot create both, so the first pass installs the CRDs and the second
 # pass, once they are established, the template.
@@ -58,10 +62,13 @@ for _ in $(seq 1 60); do
   sleep 2
 done
 kubectl --context "$context" -n "$namespace" apply --server-side -f /tmp/native-install.yaml
-for deployment in postgres minio workflow-controller argo-server kfp-argo-ui; do
+for deployment in postgres minio workflow-controller argo-server kfp-argo-ui kfp-apiserver; do
   kubectl --context "$context" -n "$namespace" rollout status "deployment/$deployment" --timeout=180s
 done
-kubectl --context "$context" -n "$namespace" apply -f /tmp/native-version.yaml
+# Experiments, pipelines and versions are served by the aggregated API; the
+# kube-apiserver marks it Available once it reaches the service over mTLS.
+kubectl --context "$context" wait --for=condition=Available --timeout=120s apiservice/v1alpha1.pipelines.kubeflow.org
+kubectl --context "$context" get --raw /apis/pipelines.kubeflow.org/v1alpha1 > /dev/null
 forward() {
   if [[ -n "$forward_pid" ]]; then kill "$forward_pid" 2>/dev/null || true; wait "$forward_pid" 2>/dev/null || true; fi
   kubectl --context "$context" -n "$namespace" port-forward svc/kfp-argo-ui "$port:80" > /tmp/native-port-forward.log 2>&1 &
@@ -85,8 +92,11 @@ fi
 export ARGO_SERVER="127.0.0.1:$port" ARGO_UI_URL="http://127.0.0.1:$port" ARGO_BASE_HREF=/argo ARGO_HTTP1=true ARGO_SECURE=false
 export ARGO_TOKEN="Bearer $ARGO_EDITOR_TOKEN"
 export ARGO_CONTEXT="$context" ARGO_NAMESPACE="$namespace"
+# The demo pipeline reaches the cluster the way every pipeline does: uploaded
+# through the SDK into the aggregated API as a PipelineVersion.
 export ARGO_VERSION_NAME
-ARGO_VERSION_NAME=$(uv run python -c "import yaml; print(yaml.safe_load(open('/tmp/native-version.yaml'))['metadata']['name'])")
+ARGO_VERSION_NAME=$(KFP_TEST_HOST="http://127.0.0.1:$port" KFP_TEST_NAMESPACE="$namespace" KFP_TEST_TOKEN="$ARGO_EDITOR_TOKEN" \
+  uv run python samples/argo-native/upload_demo.py /tmp/native-version.yaml)
 export PLAYWRIGHT_CHANNEL=${PLAYWRIGHT_CHANNEL:-chromium}
 # KFP_TEST_ISTIO_ONLY=true skips the single-user and tenant suites to iterate on
 # the mesh phase below; CI runs everything.
@@ -111,9 +121,9 @@ tenant=kfp-tenant-a
 # --mlflow adds the tracking server here; the plugin is configured for the
 # tenant only after the tenant journeys, so they run untracked like the
 # single-user suite did, and test_plugins.py then proves stock's plugins_input.
-uv run python samples/argo-native/deploy.py --namespace "$namespace" --ui-image kfp-argo-ui:test --auth-mode multi-user --mlflow > /tmp/native-multi-user.yaml
+uv run python samples/argo-native/deploy.py "${deploy_args[@]}" --auth-mode multi-user --mlflow > /tmp/native-multi-user.yaml
 kubectl --context "$context" -n "$namespace" apply --server-side --force-conflicts -f /tmp/native-multi-user.yaml
-for deployment in workflow-controller argo-server kfp-argo-ui mlflow; do
+for deployment in workflow-controller argo-server kfp-argo-ui mlflow kfp-apiserver; do
   kubectl --context "$context" -n "$namespace" rollout status "deployment/$deployment" --timeout=180s
 done
 if [[ "${KFP_TEST_ISTIO_ONLY:-}" != "true" ]]; then
@@ -182,9 +192,12 @@ done
 kubectl --context "$context" -n kubeflow get pods -l app.kubernetes.io/name=profile-controller
 # The UI behind the gateway, with a sidecar enforcing the ingress-only policy.
 gateway=kubeflow/kubeflow-gateway
-uv run python samples/argo-native/deploy.py --namespace "$namespace" --ui-image kfp-argo-ui:test --auth-mode multi-user --mlflow --istio-gateway "$gateway" > /tmp/native-istio.yaml
+uv run python samples/argo-native/deploy.py "${deploy_args[@]}" --auth-mode multi-user --mlflow --istio-gateway "$gateway" > /tmp/native-istio.yaml
 kubectl --context "$context" -n "$namespace" apply --server-side --force-conflicts -f /tmp/native-istio.yaml
-kubectl --context "$context" -n "$namespace" rollout status deployment/kfp-argo-ui --timeout=180s
+for deployment in kfp-argo-ui kfp-apiserver; do
+  kubectl --context "$context" -n "$namespace" rollout status "deployment/$deployment" --timeout=180s
+done
+kubectl --context "$context" wait --for=condition=Available --timeout=120s apiservice/v1alpha1.pipelines.kubeflow.org
 # A Kubeflow Profile: the controller creates the namespace and its owner's
 # bindings; the tenant bundle is applied to it as a platform would (L17).
 profile=kubeflow-user-example-com

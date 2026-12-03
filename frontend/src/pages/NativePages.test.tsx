@@ -67,16 +67,16 @@ beforeEach(() => vi.clearAllMocks());
 
 const query = (data: unknown[]) => ({ data, refetch: vi.fn(async () => ({})) });
 const experiment = {
-  apiVersion: 'v1',
-  kind: 'ConfigMap',
+  apiVersion: 'pipelines.kubeflow.org/v1alpha1',
+  kind: 'Experiment',
   metadata: { name: 'experiment', uid: 'exp-id', namespace: 'team' },
-  data: { displayName: 'Training', storageState: 'AVAILABLE' },
+  spec: { displayName: 'Training', storageState: 'AVAILABLE' },
 };
-const pipeline = (name: string, uid: string, data: Record<string, string> = {}) => ({
-  apiVersion: 'v1',
-  kind: 'ConfigMap',
+const pipeline = (name: string, uid: string, spec: Record<string, unknown> = {}) => ({
+  apiVersion: 'pipelines.kubeflow.org/v1alpha1',
+  kind: 'Pipeline',
   metadata: { name, uid, namespace: 'team', creationTimestamp: '2026-11-20T10:00:00Z' },
-  data: { displayName: name.toUpperCase(), ...data },
+  spec: { displayName: name.toUpperCase(), ...spec },
 });
 const version = (
   name: string,
@@ -84,8 +84,8 @@ const version = (
   created = '2026-11-23T10:00:00Z',
   spec: Record<string, unknown> = {},
 ) => ({
-  apiVersion: 'argoproj.io/v1alpha1',
-  kind: 'WorkflowTemplate',
+  apiVersion: 'pipelines.kubeflow.org/v1alpha1',
+  kind: 'PipelineVersion',
   metadata: {
     name,
     uid: `uid-${name}`,
@@ -119,9 +119,10 @@ const run = (
     labels: {
       ...(options.experiment ? { [EXPERIMENT]: options.experiment } : {}),
       ...(options.schedule ? { 'workflows.argoproj.io/cron-workflow': options.schedule } : {}),
+      ...(options.version ? { 'pipelines.kubeflow.org/version-id': options.version } : {}),
     },
   },
-  spec: options.version ? { workflowTemplateRef: { name: options.version } } : {},
+  spec: {},
   status: {
     phase,
     startedAt: options.created || '2026-11-23T10:00:00Z',
@@ -291,7 +292,7 @@ describe('run list', () => {
     );
   });
 
-  it('falls back to the template name and dashes when references are missing', () => {
+  it('falls back to the version id and dashes when references are missing', () => {
     setup('runs', { runs: [run('orphan', 'Running', { version: 'gone' })] });
     const row = document.querySelector('[data-row-id="uid-orphan"]')!;
     expect(row.textContent).toContain('gone');
@@ -472,7 +473,7 @@ describe('experiment list', () => {
       }),
     );
     setup('experiments', {
-      experiments: [{ ...experiment, data: { ...experiment.data, description: 'Nightly jobs' } }],
+      experiments: [{ ...experiment, spec: { ...experiment.spec, description: 'Nightly jobs' } }],
       runs,
     });
     expect(screen.getByRole('link', { name: 'Training' })).toHaveAttribute(
@@ -596,7 +597,7 @@ describe('pipeline list', () => {
     expect(screen.getByText('Trains a model')).toBeInTheDocument();
   });
 
-  it('lists a pipeline that has versions but no ConfigMap record', () => {
+  it('lists a pipeline that has versions but no pipeline record', () => {
     setup('pipelines', { versions: [version('solo', 'pipe-x')] });
     expect(screen.getByRole('link', { name: 'solo' })).toHaveAttribute(
       'href',
@@ -608,7 +609,7 @@ describe('pipeline list', () => {
     setup(
       'pipelines',
       {
-        pipelines: [pipeline('mine', 'p-1'), pipeline('shared', 'p-2', { shared: 'true' })],
+        pipelines: [pipeline('mine', 'p-1'), pipeline('shared', 'p-2', { shared: true })],
       },
       { shared: true },
     );

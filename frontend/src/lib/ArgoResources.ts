@@ -23,21 +23,24 @@ export interface NativeResource {
   data?: Record<string, string>;
 }
 const encode = encodeURIComponent;
+/** The native aggregated API: experiments, pipelines and versions in SQL behind the kube-apiserver. */
+export const NATIVE_API = '/kubernetes/apis/pipelines.kubeflow.org/v1alpha1';
+export const NATIVE_API_VERSION = 'pipelines.kubeflow.org/v1alpha1';
 export type ResourceKind =
-  | 'workflow-templates'
-  | 'cron-workflows'
-  | 'experiments'
-  | 'pipelines'
-  | 'run-state'
-  | 'schedule-limits';
+  'pipeline-versions' | 'cron-workflows' | 'experiments' | 'pipelines' | 'schedule-limits';
 const configMapKinds: Partial<Record<ResourceKind, string>> = {
-  experiments: 'experiment',
-  pipelines: 'pipeline',
-  'run-state': 'run-state',
   'schedule-limits': 'schedule-limit',
 };
+const nativeKinds: Partial<Record<ResourceKind, { plural: string; kind: string }>> = {
+  experiments: { plural: 'experiments', kind: 'Experiment' },
+  pipelines: { plural: 'pipelines', kind: 'Pipeline' },
+  'pipeline-versions': { plural: 'pipelineversions', kind: 'PipelineVersion' },
+};
+export const nativeResourcePath = (namespace: string, plural: string, name?: string) =>
+  `${NATIVE_API}/namespaces/${encode(namespace)}/${plural}` + (name ? '/' + encode(name) : '');
 
 function resourcePath(namespace: string, kind: ResourceKind, name?: string) {
+  if (nativeKinds[kind]) return nativeResourcePath(namespace, nativeKinds[kind]!.plural, name);
   const root = configMapKinds[kind]
     ? `/kubernetes/api/v1/namespaces/${encode(namespace)}/configmaps`
     : `/argo/api/v1/${kind}/${encode(namespace)}`;
@@ -49,28 +52,35 @@ export async function listResources(
   kind: ResourceKind,
   signal?: AbortSignal,
 ): Promise<NativeResource[]> {
+  const kubernetes = !!configMapKinds[kind] || !!nativeKinds[kind];
   const query = new URLSearchParams(
     configMapKinds[kind]
       ? { labelSelector: `pipelines.kubeflow.org/resource=${configMapKinds[kind]}`, limit: '100' }
-      : {
-          'listOptions.labelSelector': 'pipelines.kubeflow.org/pipeline',
-          'listOptions.limit': '100',
-        },
+      : nativeKinds[kind]
+        ? { limit: '100' }
+        : {
+            'listOptions.labelSelector': 'pipelines.kubeflow.org/pipeline',
+            'listOptions.limit': '100',
+          },
   );
   const items = await listNativeItems<NativeResource>(
     resourcePath(namespace, kind),
     query,
-    configMapKinds[kind] ? 'continue' : 'listOptions.continue',
+    kubernetes ? 'continue' : 'listOptions.continue',
     signal,
   );
   // Argo Server's protobuf JSON omits TypeMeta; the endpoint determines the kind.
   return items.map((item) => ({
     ...item,
-    apiVersion: configMapKinds[kind] ? 'v1' : 'argoproj.io/v1alpha1',
+    apiVersion: configMapKinds[kind]
+      ? 'v1'
+      : nativeKinds[kind]
+        ? NATIVE_API_VERSION
+        : 'argoproj.io/v1alpha1',
     kind: configMapKinds[kind]
       ? 'ConfigMap'
-      : kind === 'workflow-templates'
-        ? 'WorkflowTemplate'
+      : nativeKinds[kind]
+        ? nativeKinds[kind]!.kind
         : 'CronWorkflow',
   }));
 }
@@ -81,11 +91,10 @@ export async function createResource(
   resource: NativeResource,
 ) {
   const expected = {
-    'workflow-templates': 'WorkflowTemplate',
+    'pipeline-versions': 'PipelineVersion',
     'cron-workflows': 'CronWorkflow',
-    experiments: 'ConfigMap',
-    pipelines: 'ConfigMap',
-    'run-state': 'ConfigMap',
+    experiments: 'Experiment',
+    pipelines: 'Pipeline',
     'schedule-limits': 'ConfigMap',
   }[kind];
   if (
@@ -96,14 +105,14 @@ export async function createResource(
     throw new Error(`Expected a named ${expected} in namespace ${namespace}.`);
   }
   if (
-    kind === 'workflow-templates' &&
+    kind === 'pipeline-versions' &&
     !resource.metadata.labels?.['pipelines.kubeflow.org/pipeline']
   )
     throw new Error(
-      'WorkflowTemplate needs the pipelines.kubeflow.org/pipeline label. Compile with the native KFP compiler.',
+      'A pipeline version needs the pipelines.kubeflow.org/pipeline label. Compile with the native KFP compiler.',
     );
-  const key = kind === 'workflow-templates' ? 'template' : 'cronWorkflow';
-  const body = configMapKinds[kind] ? resource : { namespace, [key]: resource };
+  const body =
+    configMapKinds[kind] || nativeKinds[kind] ? resource : { namespace, cronWorkflow: resource };
   return (
     await argoRequest(resourcePath(namespace, kind), undefined, {
       method: 'POST',
@@ -164,6 +173,8 @@ export async function submitRun(
     ...version.metadata.labels,
     ...(version.metadata.uid ? { 'pipelines.kubeflow.org/version-id': version.metadata.uid } : {}),
     ...(experiment ? { 'pipelines.kubeflow.org/experiment': experiment } : {}),
+    // Storage state is a label so Argo's archive filters it in SQL.
+    'pipelines.kubeflow.org/storage-state': 'AVAILABLE',
   };
   const workflow = {
     apiVersion: 'argoproj.io/v1alpha1',
@@ -175,9 +186,7 @@ export async function submitRun(
       annotations: {
         ...artifactRoot.annotations,
         ...plugins.annotations,
-        'pipelines.kubeflow.org/storage-state': 'AVAILABLE',
         ...parameterAnnotations(version, parameters),
-        'pipelines.kubeflow.org/workflow-template': version.metadata.name,
         ...(name ? { 'pipelines.kubeflow.org/display-name': name } : {}),
         ...(description ? { 'pipelines.kubeflow.org/description': description } : {}),
       },
