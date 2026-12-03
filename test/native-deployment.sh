@@ -179,16 +179,23 @@ for _ in $(seq 1 60); do
   sleep 5
 done
 kubectl --context "$context" -n kubeflow get pods -l app.kubernetes.io/name=profile-controller
-# The UI behind the gateway, with a sidecar enforcing the ingress-only policy.
+# metacontroller, which calls the tenant sync hook (stock vendored it under
+# third-party/metacontroller and ran its profile controller through it).
+metacontroller_version=v4.18.1
+kubectl --context "$context" apply --server-side -k "https://github.com/metacontroller/metacontroller/manifests/production?ref=$metacontroller_version"
+kubectl --context "$context" -n metacontroller rollout status statefulset/metacontroller --timeout=180s
+# The UI behind the gateway, with a sidecar enforcing the ingress-only policy,
+# and the tenant hook registered with metacontroller.
 gateway=kubeflow/kubeflow-gateway
-uv run python samples/argo-native/deploy.py "${deploy_args[@]}" --auth-mode multi-user --mlflow --istio-gateway "$gateway" > /tmp/native-istio.yaml
+uv run python samples/argo-native/deploy.py "${deploy_args[@]}" --auth-mode multi-user --mlflow --istio-gateway "$gateway" --metacontroller > /tmp/native-istio.yaml
 kubectl --context "$context" -n "$namespace" apply --server-side --force-conflicts -f /tmp/native-istio.yaml
 for deployment in kfp-argo-ui kfp-apiserver; do
   kubectl --context "$context" -n "$namespace" rollout status "deployment/$deployment" --timeout=180s
 done
 kubectl --context "$context" wait --for=condition=Available --timeout=120s apiservice/v1alpha1.pipelines.kubeflow.org
-# A Kubeflow Profile: the controller creates the namespace and its owner's
-# bindings; the tenant bundle is applied to it as a platform would (L17).
+# A Kubeflow Profile: the controller creates the namespace, labelled
+# pipelines.kubeflow.org/enabled=true, and its owner's bindings; metacontroller
+# then has the tenant hook populate the namespace with no step here (L17).
 profile=kubeflow-user-example-com
 owner=user@example.com
 kubectl --context "$context" apply -f - <<MANIFEST
@@ -206,7 +213,14 @@ for _ in $(seq 1 60); do
   sleep 5
 done
 kubectl --context "$context" -n "$profile" get rolebinding namespaceAdmin
-uv run python samples/argo-native/deploy.py --namespace "$namespace" --tenant "$profile" | kubectl --context "$context" apply --server-side -f -
+# The hook's bundle arrives through metacontroller; the repository ConfigMap is
+# the last item it emits.
+for _ in $(seq 1 60); do
+  if kubectl --context "$context" -n "$profile" get configmap artifact-repositories serviceaccount argo-workflow >/dev/null 2>&1; then break; fi
+  sleep 2
+done
+kubectl --context "$context" -n "$profile" get configmap artifact-repositories serviceaccount argo-workflow secret my-minio-cred rolebinding kfp-cache configmap kfp-launcher
+kubectl --context "$context" -n "$profile" get configmap artifact-repositories -o jsonpath='{.metadata.ownerReferences[0].kind}/{.metadata.ownerReferences[0].name}{"\n"}'
 kubectl --context "$context" -n "$profile" apply -f - <<MANIFEST
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

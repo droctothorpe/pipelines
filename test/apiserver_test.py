@@ -1170,3 +1170,287 @@ def test_mlflow_binding_defaults_and_credentials_match_stock():
             {'mlflow': {'experiment_name': 3}},
             'team',
         )
+
+
+# -- the tenant sync hook (stock's pipelines-profile-controller)
+
+from apiserver import tenants  # noqa: E402
+
+ENABLED = {'pipelines.kubeflow.org/enabled': 'true'}
+
+
+def platform_objects(namespace='platform', launcher=True):
+    """The platform namespace's objects as the Kubernetes API returns them,
+    identity and history included."""
+    live = {}
+
+    def add(api_version, kind, name, **body):
+        resource = {
+            'apiVersion': api_version,
+            'kind': kind,
+            'metadata': {
+                'name': name,
+                'namespace': namespace,
+                'uid': 'u-' + name,
+                'resourceVersion': '7',
+                'managedFields': [{'manager': 'kubectl'}],
+                'annotations': {
+                    'kubectl.kubernetes.io/last-applied-configuration': '{}'
+                },
+            },
+            **body,
+        }
+        live[(tenants.RESOURCES[kind], namespace, name)] = resource
+        return resource
+
+    rbac = 'rbac.authorization.k8s.io/v1'
+    binding = {'apiGroup': 'rbac.authorization.k8s.io', 'kind': 'Role'}
+    add(
+        'v1',
+        'ServiceAccount',
+        'argo-workflow',
+        secrets=[{'name': 'argo-workflow-token-abc'}],
+    )
+    add(rbac, 'Role', 'argo-workflow', rules=[{'verbs': ['create']}])
+    add(
+        rbac,
+        'RoleBinding',
+        'argo-workflow',
+        roleRef={**binding, 'name': 'argo-workflow'},
+        subjects=[{'kind': 'ServiceAccount', 'name': 'argo-workflow'}],
+    )
+    add('v1', 'ConfigMap', 'kfp-cache')['metadata']['labels'] = {
+        'workflows.argoproj.io/configmap-type': 'Cache'
+    }
+    add(rbac, 'Role', 'kfp-cache', rules=[{'verbs': ['get', 'update']}])
+    add(
+        rbac,
+        'RoleBinding',
+        'kfp-cache',
+        roleRef={**binding, 'name': 'kfp-cache'},
+        subjects=[{'kind': 'ServiceAccount', 'name': 'argo'}],
+    )
+    add(rbac, 'Role', 'kfp-template-config', rules=[{'verbs': ['create']}])
+    add(
+        rbac,
+        'RoleBinding',
+        'kfp-template-config',
+        roleRef={**binding, 'name': 'kfp-template-config'},
+        subjects=[{'kind': 'ServiceAccount', 'name': 'argo'}],
+    )
+    add(
+        'v1',
+        'Secret',
+        'my-minio-cred',
+        type='Opaque',
+        data={'accesskey': 'YWRtaW4=', 'secretkey': 'cGFzc3dvcmQ='},
+    )
+    repositories = add(
+        'v1',
+        'ConfigMap',
+        'artifact-repositories',
+        data={
+            'default-v1': 's3:\n  bucket: argo-artifacts\n  endpoint: minio:9000\n'
+        },
+    )
+    repositories['metadata']['annotations'][
+        'workflows.argoproj.io/default-artifact-repository'
+    ] = 'default-v1'
+    if launcher:
+        add(
+            'v1',
+            'ConfigMap',
+            'kfp-launcher',
+            data={'plugins.mlflow': json.dumps(MLFLOW)},
+        )
+    return live
+
+
+class FakeNamespacedKubernetes(FakeKubernetes):
+    def __init__(self, objects):
+        super().__init__()
+        self.objects = objects
+
+    def get_namespaced(self, api_version, resource, namespace, name):
+        return self.objects.get((resource, namespace, name))
+
+
+def namespace_object(name, labels=None):
+    return {
+        'apiVersion': 'v1',
+        'kind': 'Namespace',
+        'metadata': {'name': name, 'labels': labels or {}},
+    }
+
+
+def sync_request(namespace):
+    """What metacontroller POSTs to a DecoratorController's sync hook."""
+    return {
+        'controller': {'metadata': {'name': 'kfp-apiserver-platform'}},
+        'object': namespace,
+        'attachments': {},
+    }
+
+
+def test_tenant_hook_copies_the_platform_bundle_into_a_labelled_namespace():
+    hook = tenants.Hook(
+        FakeNamespacedKubernetes(platform_objects()), 'platform'
+    )
+    reply = hook.sync(sync_request(namespace_object('team-a', ENABLED)))
+    attachments = reply['attachments']
+    assert [(a['kind'], a['metadata']['name']) for a in attachments] == [
+        ('ServiceAccount', 'argo-workflow'),
+        ('Role', 'argo-workflow'),
+        ('RoleBinding', 'argo-workflow'),
+        ('ConfigMap', 'kfp-cache'),
+        ('Role', 'kfp-cache'),
+        ('RoleBinding', 'kfp-cache'),
+        ('Role', 'kfp-template-config'),
+        ('RoleBinding', 'kfp-template-config'),
+        ('Secret', 'my-minio-cred'),
+        ('ConfigMap', 'artifact-repositories'),
+        ('ConfigMap', 'kfp-launcher'),
+    ]
+    assert all(a['metadata']['namespace'] == 'team-a' for a in attachments)
+    # Only what the tenant needs: none of the platform object's identity,
+    # history or token references.
+    for attachment in attachments:
+        assert set(attachment['metadata']) <= {
+            'name',
+            'namespace',
+            'labels',
+            'annotations',
+        }
+        assert 'kubectl.kubernetes.io/last-applied-configuration' not in (
+            attachment['metadata'].get('annotations', {})
+        )
+    by_name = {(a['kind'], a['metadata']['name']): a for a in attachments}
+    assert 'secrets' not in by_name[('ServiceAccount', 'argo-workflow')]
+    # The workflow account is the tenant's own; the controller's is the
+    # platform's.
+    assert by_name[('RoleBinding', 'argo-workflow')]['subjects'] == [
+        {
+            'kind': 'ServiceAccount',
+            'name': 'argo-workflow',
+            'namespace': 'team-a',
+        }
+    ]
+    assert by_name[('RoleBinding', 'kfp-cache')]['subjects'] == [
+        {'kind': 'ServiceAccount', 'name': 'argo', 'namespace': 'platform'}
+    ]
+    assert (
+        by_name[('RoleBinding', 'kfp-cache')]['roleRef']['name'] == 'kfp-cache'
+    )
+    assert by_name[('ConfigMap', 'kfp-cache')]['metadata']['labels'] == {
+        'workflows.argoproj.io/configmap-type': 'Cache'
+    }
+    repositories = by_name[('ConfigMap', 'artifact-repositories')]
+    assert repositories['metadata']['annotations'] == {
+        'workflows.argoproj.io/default-artifact-repository': 'default-v1'
+    }
+    assert repositories['data'] == {
+        'default-v1': 's3:\n  bucket: argo-artifacts\n  endpoint: minio.platform:9000\n'
+    }
+    assert by_name[('Secret', 'my-minio-cred')] == {
+        'apiVersion': 'v1',
+        'kind': 'Secret',
+        'metadata': {'name': 'my-minio-cred', 'namespace': 'team-a'},
+        'type': 'Opaque',
+        'data': {'accesskey': 'YWRtaW4=', 'secretkey': 'cGFzc3dvcmQ='},
+    }
+    assert by_name[('ConfigMap', 'kfp-launcher')]['data'] == {
+        'plugins.mlflow': json.dumps(MLFLOW)
+    }
+
+
+def test_tenant_hook_leaves_other_namespaces_and_the_platform_alone():
+    hook = tenants.Hook(
+        FakeNamespacedKubernetes(platform_objects()), 'platform'
+    )
+    assert hook.sync(sync_request(namespace_object('team-b'))) == {
+        'attachments': []
+    }
+    assert hook.sync(
+        sync_request(
+            namespace_object(
+                'team-b', {'pipelines.kubeflow.org/enabled': 'false'}
+            )
+        )
+    ) == {'attachments': []}
+    # The platform namespace carries the label for the webhook; it is the
+    # source, not a tenant.
+    assert hook.sync(sync_request(namespace_object('platform', ENABLED))) == {
+        'attachments': []
+    }
+    # No launcher on the platform, none in the tenant.
+    bare = tenants.Hook(
+        FakeNamespacedKubernetes(platform_objects(launcher=False)), 'platform'
+    )
+    names = [
+        a['metadata']['name']
+        for a in bare.sync(sync_request(namespace_object('team-a', ENABLED)))[
+            'attachments'
+        ]
+    ]
+    assert len(names) == 10 and 'kfp-launcher' not in names
+    # A missing required source is an error metacontroller retries, not a
+    # half bundle.
+    objects = platform_objects()
+    del objects[('secrets', 'platform', 'my-minio-cred')]
+    broken = tenants.Hook(FakeNamespacedKubernetes(objects), 'platform')
+    with pytest.raises(store.ApiError) as error:
+        broken.sync(sync_request(namespace_object('team-a', ENABLED)))
+    assert error.value.code == 500
+    assert 'Secret my-minio-cred is missing' in error.value.message
+    with pytest.raises(store.ApiError) as error:
+        hook.sync({'object': {}})
+    assert error.value.code == 400
+
+
+def test_tenant_hook_listener_serves_only_the_hook():
+    """Metacontroller calls the hook over plain HTTP on its own port; that
+    listener answers the hook and nothing else, and the TLS listener has no
+    hook."""
+    object_store = store.Store('sqlite://:memory:')
+    hook = tenants.Hook(
+        FakeNamespacedKubernetes(platform_objects()), 'platform'
+    )
+    running = server.serve_in_thread(object_store, hook=hook, hook_only=True)
+    base = f'http://127.0.0.1:{running.server_address[1]}'
+    try:
+        request = urllib.request.Request(
+            base + '/hooks/namespaces',
+            data=json.dumps(
+                sync_request(namespace_object('team-a', ENABLED))
+            ).encode(),
+            method='POST',
+            headers={'Content-Type': 'application/json'},
+        )
+        with urllib.request.urlopen(request) as reply:
+            body = json.load(reply)
+        assert len(body['attachments']) == 11
+        with pytest.raises(urllib.error.HTTPError) as refused:
+            urllib.request.urlopen(base + '/hooks/namespaces')
+        assert refused.value.code == 405
+        with pytest.raises(urllib.error.HTTPError) as refused:
+            urllib.request.urlopen(base + API + '/experiments')
+        assert refused.value.code == 404
+        with urllib.request.urlopen(base + '/healthz') as reply:
+            assert json.load(reply) == {'status': 'ok'}
+    finally:
+        running.shutdown()
+        running.server_close()
+    bare = server.serve_in_thread(object_store)
+    try:
+        request = urllib.request.Request(
+            f'http://127.0.0.1:{bare.server_address[1]}/hooks/namespaces',
+            data=b'{}',
+            method='POST',
+            headers={'Content-Type': 'application/json'},
+        )
+        with pytest.raises(urllib.error.HTTPError) as refused:
+            urllib.request.urlopen(request)
+        assert refused.value.code == 501
+    finally:
+        bare.shutdown()
+        bare.server_close()

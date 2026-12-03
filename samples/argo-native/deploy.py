@@ -21,6 +21,7 @@ import argparse
 import copy
 import json
 import os
+import sys
 import urllib.request
 from pathlib import Path
 
@@ -39,11 +40,15 @@ DEFAULT_USERID_HEADER = 'kubeflow-userid'
 DEFAULT_INGRESS_PRINCIPAL = (
     'cluster.local/ns/istio-system/sa/istio-ingressgateway-service-account'
 )
-# Per-namespace resources every namespace that runs pipelines needs.
-TENANT_RESOURCES = {'argo-workflow', 'kfp-cache', 'kfp-template-config'}
-# Marks a namespace that runs pipelines: the plugin admission webhook binds the
-# namespace's run plugins into every Workflow created there.
-PIPELINES_NAMESPACE_LABEL = 'pipelines.kubeflow.org/pipelines'
+# The tenant bundle and stock's opt-in namespace label (Kubeflow's profile
+# controller sets it on every profile namespace): the plugin admission webhook
+# selects namespaces by it and the metacontroller hook populates them.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from apiserver import tenants  # noqa: E402
+
+PIPELINES_NAMESPACE_LABELS = {tenants.LABEL: tenants.LABEL_VALUE}
+# metacontroller's install, the hook's caller.
+METACONTROLLER_NAMESPACE = 'metacontroller'
 # The Kubeflow profile controller binds these aggregated roles to namespace members.
 AGGREGATION = 'rbac.authorization.kubeflow.org/aggregate-to-kubeflow-'
 
@@ -169,9 +174,7 @@ def repository_data(configmap, namespace, multi_user):
     for key, value in configmap.get('data', {}).items():
         value = value.replace('bucket: my-bucket', 'bucket: argo-artifacts')
         if multi_user:
-            value = value.replace(
-                'endpoint: minio:9000', f'endpoint: minio.{namespace}:9000'
-            )
+            value = tenants.qualify_endpoint(value, namespace)
         configmap['data'][key] = value
 
 
@@ -182,6 +185,8 @@ API_GROUP = 'pipelines.kubeflow.org'
 API_VERSION = 'v1alpha1'
 API_NAME = 'kfp-apiserver'
 API_PORT = 8443
+# Plain HTTP for metacontroller's sync hook, as stock's profile controller.
+HOOK_PORT = 8080
 
 
 def tls_assets(namespace, days=3650):
@@ -278,11 +283,18 @@ def tls_assets(namespace, days=3650):
     )
 
 
-def apiserver_resources(namespace, api_image, database_url=None, tls=None):
+def apiserver_resources(
+    namespace, api_image, database_url=None, tls=None, metacontroller=False
+):
     """The aggregated ``pipelines.kubeflow.org`` API: experiments, pipelines
     and pipeline versions persisted in the archive's database, registered with
     the kube-apiserver through an APIService so clients reach it with their
-    Kubernetes credentials and RBAC."""
+    Kubernetes credentials and RBAC.
+
+    The same server is the plugin admission webhook and, over plain HTTP on
+    its own port, the tenant sync hook; ``metacontroller`` registers the
+    hook as a DecoratorController on labelled namespaces.
+    """
     import base64
     import hashlib
 
@@ -304,11 +316,45 @@ def apiserver_resources(namespace, api_image, database_url=None, tls=None):
         for key_name in ('username', 'password')
     ]
     secret_env[0]['name'] = 'KFP_DB_USER'
-    return [
+    # What the tenant hook copies out of this namespace, by name.
+    by_kind = {}
+    for _, kind, name in tenants.SOURCES + tenants.OPTIONAL_SOURCES:
+        by_kind.setdefault(kind, []).append(name)
+    source_rules = [
+        {
+            'apiGroups': [
+                'rbac.authorization.k8s.io'
+                if kind in ('Role', 'RoleBinding')
+                else ''
+            ],
+            'resources': [tenants.RESOURCES[kind]],
+            'resourceNames': names,
+            'verbs': ['get'],
+        }
+        for kind, names in by_kind.items()
+    ]
+    result = [
         {
             'apiVersion': 'v1',
             'kind': 'ServiceAccount',
             'metadata': {'name': API_NAME, 'namespace': namespace},
+        },
+        {
+            'apiVersion': 'rbac.authorization.k8s.io/v1',
+            'kind': 'Role',
+            'metadata': {'name': f'{API_NAME}-tenants', 'namespace': namespace},
+            'rules': source_rules,
+        },
+        {
+            'apiVersion': 'rbac.authorization.k8s.io/v1',
+            'kind': 'RoleBinding',
+            'metadata': {'name': f'{API_NAME}-tenants', 'namespace': namespace},
+            'roleRef': {
+                'apiGroup': 'rbac.authorization.k8s.io',
+                'kind': 'Role',
+                'name': f'{API_NAME}-tenants',
+            },
+            'subjects': [{'kind': 'ServiceAccount', 'name': API_NAME}],
         },
         cluster_role(
             f'{API_NAME}-{namespace}',
@@ -385,9 +431,30 @@ def apiserver_resources(namespace, api_image, database_url=None, tls=None):
                                 'name': 'api',
                                 'image': api_image,
                                 'imagePullPolicy': 'IfNotPresent',
-                                'ports': [{'containerPort': API_PORT}],
+                                'ports': [
+                                    {
+                                        'name': 'https',
+                                        'containerPort': API_PORT,
+                                    },
+                                    {
+                                        'name': 'hooks',
+                                        'containerPort': HOOK_PORT,
+                                    },
+                                ],
                                 'env': secret_env
                                 + [
+                                    {
+                                        'name': 'KFP_NAMESPACE',
+                                        'valueFrom': {
+                                            'fieldRef': {
+                                                'fieldPath': 'metadata.namespace'
+                                            }
+                                        },
+                                    },
+                                    {
+                                        'name': 'KFP_HOOK_PORT',
+                                        'value': str(HOOK_PORT),
+                                    },
                                     {
                                         'name': 'KFP_DB_URL',
                                         'value': database_url,
@@ -434,7 +501,8 @@ def apiserver_resources(namespace, api_image, database_url=None, tls=None):
             'spec': {
                 'selector': {'app': API_NAME},
                 'ports': [
-                    {'name': 'https', 'port': 443, 'targetPort': API_PORT}
+                    {'name': 'https', 'port': 443, 'targetPort': API_PORT},
+                    {'name': 'http', 'port': 80, 'targetPort': HOOK_PORT},
                 ],
             },
         },
@@ -471,7 +539,7 @@ def apiserver_resources(namespace, api_image, database_url=None, tls=None):
                     'matchPolicy': 'Equivalent',
                     'timeoutSeconds': 10,
                     'namespaceSelector': {
-                        'matchLabels': {PIPELINES_NAMESPACE_LABEL: 'enabled'}
+                        'matchLabels': PIPELINES_NAMESPACE_LABELS
                     },
                     'rules': [
                         {
@@ -495,18 +563,103 @@ def apiserver_resources(namespace, api_image, database_url=None, tls=None):
             ],
         },
     ]
+    if metacontroller:
+        result.extend(tenant_controller_resources(namespace))
+    return result
+
+
+def tenant_controller_resources(namespace):
+    """Stock's ``pipelines-profile-controller``, natively: a metacontroller
+    DecoratorController on namespaces labelled for pipelines whose sync hook is
+    ``kfp-apiserver``'s plain-HTTP port, plus the NetworkPolicy stock shipped
+    so only metacontroller reaches that port (where the network plugin enforces
+    policies)."""
+    return [
+        {
+            'apiVersion': 'metacontroller.k8s.io/v1alpha1',
+            'kind': 'DecoratorController',
+            'metadata': {'name': f'{API_NAME}-{namespace}'},
+            'spec': {
+                'resyncPeriodSeconds': 3600,
+                'resources': [
+                    {
+                        'apiVersion': 'v1',
+                        'resource': 'namespaces',
+                        'labelSelector': {
+                            'matchLabels': PIPELINES_NAMESPACE_LABELS
+                        },
+                    }
+                ],
+                'attachments': [
+                    {
+                        'apiVersion': api_version,
+                        'resource': tenants.RESOURCES[kind],
+                        # A tenant may edit its repository ConfigMap (its
+                        # bucket); the others follow the platform.
+                        'updateStrategy': {
+                            'method': 'OnDelete'
+                            if kind == 'ConfigMap'
+                            else 'InPlace'
+                        },
+                    }
+                    for api_version, kind in sorted(
+                        {
+                            (api_version, kind)
+                            for api_version, kind, _ in tenants.SOURCES
+                            + tenants.OPTIONAL_SOURCES
+                        }
+                    )
+                ],
+                'hooks': {
+                    'sync': {
+                        'webhook': {
+                            'url': f'http://{API_NAME}.{namespace}{tenants.HOOK_PATH}'
+                        }
+                    }
+                },
+            },
+        },
+        {
+            'apiVersion': 'networking.k8s.io/v1',
+            'kind': 'NetworkPolicy',
+            'metadata': {'name': f'{API_NAME}-hooks', 'namespace': namespace},
+            'spec': {
+                'podSelector': {'matchLabels': {'app': API_NAME}},
+                'policyTypes': ['Ingress'],
+                'ingress': [
+                    # The aggregator and the admission webhook, from anywhere.
+                    {'ports': [{'port': API_PORT, 'protocol': 'TCP'}]},
+                    {
+                        'from': [
+                            {
+                                'namespaceSelector': {
+                                    'matchLabels': {
+                                        'kubernetes.io/metadata.name': METACONTROLLER_NAMESPACE
+                                    }
+                                },
+                                'podSelector': {
+                                    'matchLabels': {
+                                        'app.kubernetes.io/name': 'metacontroller'
+                                    }
+                                },
+                            }
+                        ],
+                        'ports': [{'port': HOOK_PORT, 'protocol': 'TCP'}],
+                    },
+                ],
+            },
+        },
+    ]
 
 
 def pipelines_namespace(name):
-    """The label that puts a namespace behind the plugin webhook; applied
-    server-side it only claims the label on an existing namespace."""
+    """Stock's opt-in label, which puts a namespace behind the plugin webhook
+    and, with metacontroller, has the tenant hook populate it; applied server-
+    side it only claims the label on an existing namespace."""
     return {
         'apiVersion': 'v1',
         'kind': 'Namespace',
-        'metadata': {
-            'name': name,
-            'labels': {PIPELINES_NAMESPACE_LABEL: 'enabled'},
-        },
+        'metadata': {'name': name, 'labels': dict(PIPELINES_NAMESPACE_LABELS)},
     }
 
 
@@ -603,37 +756,37 @@ def tenant_resources(upstream, namespace, tenant, mlflow=False):
     repository with its credentials (the controller's own default is the
     quick-start's test plugin). Access for people comes from the aggregated
     Kubeflow roles."""
-    result = [pipelines_namespace(tenant)]
+    # The platform namespace's objects as `resources()` emits them, copied the
+    # way the hook copies the live ones.
+    platform = {}
     for original in upstream:
-        if original and (original['kind'], original['metadata']['name']) in {
+        if not original:
+            continue
+        key = (original['kind'], original['metadata']['name'])
+        if key in {
             ('Secret', 'my-minio-cred'),
             ('ConfigMap', 'artifact-repositories'),
         }:
             resource = copy.deepcopy(original)
-            resource['metadata']['namespace'] = tenant
             if resource['kind'] == 'ConfigMap':
                 repository_data(resource, namespace, True)
-            result.append(resource)
+            platform[key] = resource
     for resource in native_rbac():
-        if resource['metadata']['name'] not in TENANT_RESOURCES:
-            continue
-        resource = copy.deepcopy(resource)
-        resource['metadata']['namespace'] = tenant
-        for subject in resource.get('subjects', []):
-            # The controller's account lives in the platform namespace.
-            if subject['name'] == 'argo':
-                subject['namespace'] = namespace
-        result.append(resource)
+        platform[(resource['kind'], resource['metadata']['name'])] = resource
     if mlflow:
         # The tenant tracks into the platform namespace's MLflow server.
-        result.append(
-            mlflow_launcher_config(
-                tenant,
-                namespace,
-                {'authType': 'none', 'injectUserEnvVars': True},
-            )
+        platform[('ConfigMap', 'kfp-launcher')] = mlflow_launcher_config(
+            namespace,
+            namespace,
+            {'authType': 'none', 'injectUserEnvVars': True},
         )
-    return result
+    sources = [
+        platform.get((kind, name))
+        for _, kind, name in tenants.SOURCES + tenants.OPTIONAL_SOURCES
+    ]
+    return [pipelines_namespace(tenant)] + tenants.bundle(
+        sources, namespace, tenant
+    )
 
 
 def resources(
@@ -649,6 +802,7 @@ def resources(
     api_image='kfp-apiserver:dev',
     api_database_url=None,
     tls=None,
+    metacontroller=False,
 ):
     if auth_mode not in AUTH_MODES:
         raise ValueError(
@@ -658,6 +812,10 @@ def resources(
     if gateway and not multi_user:
         raise ValueError(
             'An Istio gateway is only meaningful in multi-user mode.'
+        )
+    if metacontroller and not multi_user:
+        raise ValueError(
+            'The metacontroller hook is only meaningful in multi-user mode.'
         )
     result = [pipelines_namespace(namespace)]
     for original in upstream:
@@ -882,7 +1040,9 @@ def resources(
         }
     )
     result.extend(
-        apiserver_resources(namespace, api_image, api_database_url, tls)
+        apiserver_resources(
+            namespace, api_image, api_database_url, tls, metacontroller
+        )
     )
     if mlflow:
         result.extend(mlflow_resources(namespace))
@@ -939,6 +1099,15 @@ def main():
         help='also deploy an MLflow tracking server (no auth, emptyDir store) '
         'and configure the MLflow run plugin for the namespace or tenant',
     )
+    parser.add_argument(
+        '--metacontroller',
+        action='store_true',
+        help="multi-user: register the tenant sync hook with the cluster's "
+        'metacontroller so every namespace labelled '
+        f'{tenants.LABEL}={tenants.LABEL_VALUE} (Kubeflow profile '
+        "namespaces) receives what --tenant emits, as stock's profile "
+        'controller did',
+    )
     args = parser.parse_args()
     url = f'https://raw.githubusercontent.com/argoproj/argo-workflows/{VERSION}/manifests/quick-start-postgres.yaml'
     with urllib.request.urlopen(url, timeout=60) as response:
@@ -960,6 +1129,7 @@ def main():
             args.mlflow,
             args.api_image,
             args.api_database_url,
+            metacontroller=args.metacontroller,
         )
     print(yaml.safe_dump_all(emitted, sort_keys=False))
 

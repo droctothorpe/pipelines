@@ -54,6 +54,10 @@ SubjectAccessReview for that user on every proxied request (`ui-proxy.js`
 `authorize`, paths it does not know are refused) and then acts with its own
 cluster-scoped account. The UI is also served under `/pipeline/` for the central
 dashboard, which names the namespace over postMessage (`src/lib/Dashboard.ts`).
-Tenant namespaces get `deploy.py --tenant`; people get access through the
-aggregated `kfp-native-edit`/`kfp-native-view` ClusterRoles. See
+Tenant namespaces are populated by the metacontroller sync hook `kfp-apiserver`
+serves on its plain port (`apiserver/tenants.py`, registered by `deploy.py
+--metacontroller` on stock's `pipelines.kubeflow.org/enabled=true` label), or by
+applying `deploy.py --tenant` by hand where there is no metacontroller; people
+get access through the aggregated `kfp-native-edit`/`kfp-native-view`
+ClusterRoles. See
 [samples/argo-native/README.md](../../samples/argo-native/README.md).

@@ -138,11 +138,17 @@ class LiveWorkflows:
             f'/apis/argoproj.io/v1alpha1/namespaces/{namespace}/workflows/{name}',
         )
 
+    def get_namespaced(self, api_version, resource, namespace, name):
+        """One namespaced object (``resource`` is the plural, as in the API
+        path), or None when it does not exist."""
+        prefix = '/api/v1' if api_version == 'v1' else f'/apis/{api_version}'
+        return self._request(
+            'GET', f'{prefix}/namespaces/{namespace}/{resource}/{name}'
+        )
+
     def get_config_map(self, namespace, name):
         """A namespace's ConfigMap, or None when it does not exist."""
-        return self._request(
-            'GET', f'/api/v1/namespaces/{namespace}/configmaps/{name}'
-        )
+        return self.get_namespaced('v1', 'configmaps', namespace, name)
 
     def patch_labels(self, namespace, name, labels):
         return self._request(

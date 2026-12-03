@@ -12,7 +12,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from . import plugins, storage_state, store
+from . import plugins, storage_state, store, tenants
 from .store import API_VERSION, GROUP, RESOURCES, VERSION, ApiError
 
 log = logging.getLogger('kfp-apiserver')
@@ -175,6 +175,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def dispatch(self, method):
         try:
+            # The plain hook listener serves metacontroller and nothing else.
+            if self.server.hook_only and urlsplit(self.path).path not in (
+                tenants.HOOK_PATH,
+                '/healthz',
+            ):
+                raise ApiError(404, 'NotFound', 'not served on this port')
             # The kube-apiserver calls admission webhooks without the
             # front-proxy certificate; that route is authenticated by the TLS
             # server certificate alone and mutates nothing but the request.
@@ -218,6 +224,21 @@ class Handler(BaseHTTPRequestHandler):
                     400, 'BadRequest', 'an AdmissionReview is required'
                 )
             return 200, self.server.webhook.admit(body)
+        if url.path == tenants.HOOK_PATH:
+            if method != 'POST':
+                raise ApiError(
+                    405, 'MethodNotAllowed', 'sync requests are POSTed'
+                )
+            if self.server.hook is None:
+                raise ApiError(
+                    501,
+                    'NotImplemented',
+                    'the tenant hook is not configured on this server',
+                )
+            body = self.read_body()
+            if body is None:
+                raise ApiError(400, 'BadRequest', 'a sync request is required')
+            return 200, self.server.hook.sync(body)
         if method == 'GET' and segments == ['apis']:
             if AGGREGATED_DISCOVERY in self.headers.get('Accept', ''):
                 # Legacy discovery serves this group; the aggregator falls back.
@@ -366,6 +387,8 @@ class Server(ThreadingHTTPServer):
         verify_client=False,
         storage_states=None,
         webhook=None,
+        hook=None,
+        hook_only=False,
     ):
         super().__init__(address, Handler)
         self.store = object_store
@@ -373,6 +396,8 @@ class Server(ThreadingHTTPServer):
         self.verify_client = verify_client
         self.storage_states = storage_states
         self.webhook = webhook
+        self.hook = hook
+        self.hook_only = hook_only
 
 
 def serve(
@@ -385,13 +410,17 @@ def serve(
     host='',
     storage_states=None,
     webhook=None,
+    hook=None,
+    hook_only=False,
 ):
     """Serve over TLS when a certificate is given, plain HTTP (local tests and
     development) otherwise.
 
     With the front-proxy CA, a client certificate it signed is verified
     when presented and required on every route but the admission
-    webhook's, which the kube-apiserver calls without one.
+    webhook's, which the kube-apiserver calls without one. ``hook_only``
+    is the plain listener for metacontroller's tenant sync hook, which
+    serves that route and nothing else.
     """
     server = Server(
         (host, port),
@@ -400,6 +429,8 @@ def serve(
         verify_client=bool(client_ca),
         storage_states=storage_states,
         webhook=webhook,
+        hook=hook,
+        hook_only=hook_only,
     )
     if certificate:
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -411,14 +442,21 @@ def serve(
         server.socket = context.wrap_socket(server.socket, server_side=True)
     log.info(
         'serving %s on port %s (%s)',
-        API_VERSION,
+        'the tenant hook' if hook_only else API_VERSION,
         server.server_address[1],
         'mTLS' if client_ca else 'TLS' if certificate else 'plain HTTP',
     )
     return server
 
 
-def serve_in_thread(object_store, port=0, storage_states=None, webhook=None):
+def serve_in_thread(
+    object_store,
+    port=0,
+    storage_states=None,
+    webhook=None,
+    hook=None,
+    hook_only=False,
+):
     """A plain-HTTP server on a loopback port for tests."""
     server = serve(
         object_store,
@@ -426,6 +464,8 @@ def serve_in_thread(object_store, port=0, storage_states=None, webhook=None):
         host='127.0.0.1',
         storage_states=storage_states,
         webhook=webhook,
+        hook=hook,
+        hook_only=hook_only,
     )
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -506,6 +546,19 @@ def main(argv=None):
         default=os.environ.get('KFP_API_CLIENT_CA_FROM_CLUSTER') == 'true',
         help='read the front-proxy CA and allowed names from kube-system',
     )
+    parser.add_argument(
+        '--hook-port',
+        type=int,
+        default=int(os.environ.get('KFP_HOOK_PORT') or 0),
+        help="plain-HTTP port for metacontroller's tenant sync hook, which "
+        "copies this deployment's per-namespace pipeline resources into "
+        'every namespace labelled for pipelines (0 disables it)',
+    )
+    parser.add_argument(
+        '--namespace',
+        default=os.environ.get('KFP_NAMESPACE', ''),
+        help='the platform namespace the tenant hook copies from',
+    )
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, stream=sys.stdout)
     client_ca = args.client_ca
@@ -533,6 +586,18 @@ def main(argv=None):
         storage_states=states,
         webhook=plugins.Webhook(kubernetes),
     )
+    if args.hook_port:
+        if not args.namespace:
+            parser.error(
+                '--namespace (KFP_NAMESPACE) is required with --hook-port'
+            )
+        hooks = serve(
+            object_store,
+            args.hook_port,
+            hook=tenants.Hook(kubernetes, args.namespace),
+            hook_only=True,
+        )
+        threading.Thread(target=hooks.serve_forever, daemon=True).start()
     server.serve_forever()
 
 

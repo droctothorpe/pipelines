@@ -43,11 +43,18 @@ Root artifact inputs are bound by the submitter too (client `_root_artifacts.py`
 UI `NativeRootArtifacts.ts`): a run argument's URI becomes an Argo input artifact
 plus the `kfp-uri-`/`kfp-meta-` parameters consumers already read.
 
+Tenant onboarding is stock's metacontroller pattern: `apiserver/tenants.py` is a
+DecoratorController sync hook on namespaces labelled
+`pipelines.kubeflow.org/enabled=true`, served on `kfp-apiserver`'s plain port and
+registered by `deploy.py --metacontroller`; it copies the platform namespace's
+workflow account, grants, artifact repository, credentials and `kfp-launcher`
+into the namespace, and `deploy.py --tenant` emits the same bundle offline.
+
 Run plugins follow the same shape and mirror stock's in-process handler
 registry, bound where stock bound them: on the server, for every run. The
 `kfp-apiserver` admission webhook (`apiserver/plugins.py`, registered by a
 `MutatingWebhookConfiguration` for Workflow creation in namespaces labelled
-`pipelines.kubeflow.org/pipelines=enabled`) binds every `plugins.<name>` block of
+`pipelines.kubeflow.org/enabled=true`, stock's label) binds every `plugins.<name>` block of
 the namespace's `kfp-launcher` ConfigMap that has a registered submitter, honours
 the submitter's `pipelines.kubeflow.org/plugins-input` annotation (stock's
 `plugins_input`), and writes the `pipelines.kubeflow.org/plugins` annotation

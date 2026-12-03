@@ -144,11 +144,19 @@ What changes:
   profile's owners and contributors can use pipelines in their namespace with no
   extra binding. Stock's `kubeflow-pipelines-edit` already grants the same Argo
   resources.
-- `--tenant NAME` emits what a namespace needs under the cluster-wide controller:
-  the `argo-workflow` account, cache state, template-offload rights, the artifact
-  repository ConfigMap and the object-store credentials. Stock's profile sync
-  creates the equivalent automatically; here it is a manifest to apply when a
-  profile is created.
+- Tenant namespaces are onboarded as stock's `pipelines-profile-controller` did
+  it: `--metacontroller` registers a metacontroller `DecoratorController` whose
+  sync hook is `kfp-apiserver`'s plain-HTTP port, and every namespace labelled
+  `pipelines.kubeflow.org/enabled=true` (the label Kubeflow's profile controller
+  gives profile namespaces) receives, copied from the platform namespace, the
+  `argo-workflow` account, cache state, template-offload rights, the artifact
+  repository ConfigMap, the object-store credentials and the `kfp-launcher`
+  plugin configuration. metacontroller must be installed
+  (`kubectl apply --server-side -k https://github.com/metacontroller/metacontroller/manifests/production?ref=v4.18.1`);
+  a NetworkPolicy admits only its pods to the hook port where the network plugin
+  enforces policies. A tenant's edit to its `artifact-repositories` ConfigMap
+  (its bucket) is kept. Without metacontroller, `--tenant NAME` emits the same
+  bundle offline to apply by hand.
 - `--istio-gateway NAMESPACE/NAME` adds the VirtualService that serves the UI at
   `/pipeline` (the path the central dashboard links to) and an AuthorizationPolicy
   admitting only the ingress gateway (`--ingress-principal`), so nobody inside the
@@ -202,8 +210,9 @@ working set, Argo's archive and these tables are the record.
 
 The same server is the deployment's admission webhook for Workflows: the
 `MutatingWebhookConfiguration` `kfp-apiserver-<ns>` sends every Workflow created
-in a namespace labelled `pipelines.kubeflow.org/pipelines=enabled` (the platform
-namespace and every `--tenant`) to `/webhooks/workflows`, where the namespace's
+in a namespace labelled `pipelines.kubeflow.org/enabled=true` (stock's label: the
+platform namespace, every `--tenant` and every Kubeflow profile namespace) to
+`/webhooks/workflows`, where the namespace's
 [run plugins](#run-plugins) are bound into it before it is stored. The webhook
 reads one ConfigMap and the request; it needs the server to be up to admit a
 Workflow (`failurePolicy: Fail`), so a stopped `kfp-apiserver` stops run

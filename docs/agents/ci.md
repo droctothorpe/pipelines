@@ -10,7 +10,8 @@ and the CLI install step), as stock's end-to-end matrix did.
 The newest-Kubernetes leg also sets `KFP_TEST_ISTIO=true`: after the single-user and
 tenant suites it installs Istio and the Kubeflow profile controller from the community
 distribution at the revision stock's CI pins, redeploys the UI behind the Kubeflow
-gateway, creates a Profile and runs the multi-user suites through the ingress gateway,
+gateway, installs metacontroller, creates a Profile, waits for the tenant hook to
+populate its namespace and runs the multi-user suites through the ingress gateway,
 as stock's multi-user legs did. `KFP_TEST_ISTIO_ONLY=true` skips the earlier suites to
 iterate on that phase on a local Kind cluster.
 The aggregate `ci-passed` job requires all native jobs to succeed. Backend/Go image

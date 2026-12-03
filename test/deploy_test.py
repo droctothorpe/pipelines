@@ -164,8 +164,11 @@ def test_aggregated_api_is_registered_with_the_cluster():
     assert deployment['spec']['template']['metadata']['annotations'][
         'pipelines.kubeflow.org/tls-hash'
     ]
+    # TLS for the aggregator and the admission webhook; plain HTTP for
+    # metacontroller's tenant hook.
     assert by_kind['Service']['kfp-apiserver']['spec']['ports'] == [
-        {'name': 'https', 'port': 443, 'targetPort': 8443}
+        {'name': 'https', 'port': 443, 'targetPort': 8443},
+        {'name': 'http', 'port': 80, 'targetPort': 8080},
     ]
     # The front-proxy CA lives in kube-system; a cluster role naming that one
     # ConfigMap reads it without a cross-namespace object in the bundle, and
@@ -225,8 +228,9 @@ def test_aggregated_api_is_registered_with_the_cluster():
             'scope': 'Namespaced',
         }
     ]
+    # Stock's opt-in label, which Kubeflow's profile controller sets.
     assert rule['namespaceSelector'] == {
-        'matchLabels': {'pipelines.kubeflow.org/pipelines': 'enabled'}
+        'matchLabels': {'pipelines.kubeflow.org/enabled': 'true'}
     }
     assert rule['clientConfig']['service'] == {
         'name': 'kfp-apiserver',
@@ -236,7 +240,7 @@ def test_aggregated_api_is_registered_with_the_cluster():
     }
     assert base64.b64decode(rule['clientConfig']['caBundle']).decode() == ca
     assert by_kind['Namespace']['isolated']['metadata']['labels'] == {
-        'pipelines.kubeflow.org/pipelines': 'enabled'
+        'pipelines.kubeflow.org/enabled': 'true'
     }
     assert not any(
         'workflowtemplates' in rule.get('resources', [])
@@ -610,7 +614,7 @@ def test_tenant_bundle_prepares_a_namespace_for_the_cluster_wide_controller():
         'kind': 'Namespace',
         'metadata': {
             'name': 'team-a',
-            'labels': {'pipelines.kubeflow.org/pipelines': 'enabled'},
+            'labels': {'pipelines.kubeflow.org/enabled': 'true'},
         },
     }
     offload = next(
@@ -633,3 +637,140 @@ def test_tenant_bundle_prepares_a_namespace_for_the_cluster_wide_controller():
     }
     assert 'endpoint: minio.platform:9000' in repositories['data']['default-v1']
     assert 'bucket: argo-artifacts' in repositories['data']['default-v1']
+
+
+def test_metacontroller_registers_the_tenant_hook_on_labelled_namespaces():
+    """Stock's pipelines-profile-controller, natively: a DecoratorController on
+    namespaces carrying stock's opt-in label whose sync hook is the API
+    server's plain port, reading the platform's sources by name."""
+    module, upstream, result = multi_user(metacontroller=True)
+    by_kind = {}
+    for item in result:
+        by_kind.setdefault(item['kind'], {})[item['metadata']['name']] = item
+    controller = by_kind['DecoratorController']['kfp-apiserver-platform']
+    assert controller['spec']['resources'] == [
+        {
+            'apiVersion': 'v1',
+            'resource': 'namespaces',
+            'labelSelector': {
+                'matchLabels': {'pipelines.kubeflow.org/enabled': 'true'}
+            },
+        }
+    ]
+    assert controller['spec']['hooks'] == {
+        'sync': {
+            'webhook': {'url': 'http://kfp-apiserver.platform/hooks/namespaces'}
+        }
+    }
+    assert controller['spec']['resyncPeriodSeconds'] == 3600
+    # A tenant may change its repository ConfigMap (its bucket) and keep it.
+    assert {
+        a['resource']: a['updateStrategy']['method']
+        for a in controller['spec']['attachments']
+    } == {
+        'configmaps': 'OnDelete',
+        'rolebindings': 'InPlace',
+        'roles': 'InPlace',
+        'secrets': 'InPlace',
+        'serviceaccounts': 'InPlace',
+    }
+    container = by_kind['Deployment']['kfp-apiserver']['spec']['template'][
+        'spec'
+    ]['containers'][0]
+    assert container['ports'] == [
+        {'name': 'https', 'containerPort': 8443},
+        {'name': 'hooks', 'containerPort': 8080},
+    ]
+    env = {item['name']: item for item in container['env']}
+    assert env['KFP_HOOK_PORT']['value'] == '8080'
+    assert env['KFP_NAMESPACE']['valueFrom'] == {
+        'fieldRef': {'fieldPath': 'metadata.namespace'}
+    }
+    rules = {
+        (rule['apiGroups'][0], rule['resources'][0]): sorted(
+            rule['resourceNames']
+        )
+        for rule in by_kind['Role']['kfp-apiserver-tenants']['rules']
+    }
+    assert rules == {
+        ('', 'serviceaccounts'): ['argo-workflow'],
+        ('rbac.authorization.k8s.io', 'roles'): [
+            'argo-workflow',
+            'kfp-cache',
+            'kfp-template-config',
+        ],
+        ('rbac.authorization.k8s.io', 'rolebindings'): [
+            'argo-workflow',
+            'kfp-cache',
+            'kfp-template-config',
+        ],
+        ('', 'configmaps'): [
+            'artifact-repositories',
+            'kfp-cache',
+            'kfp-launcher',
+        ],
+        ('', 'secrets'): ['my-minio-cred'],
+    }
+    assert all(
+        rule['verbs'] == ['get']
+        for rule in by_kind['Role']['kfp-apiserver-tenants']['rules']
+    )
+    assert by_kind['RoleBinding']['kfp-apiserver-tenants']['subjects'] == [
+        {'kind': 'ServiceAccount', 'name': 'kfp-apiserver'}
+    ]
+    # As stock: only metacontroller reaches the hook port; the TLS port stays
+    # open to the aggregator and the admission webhook.
+    policy = by_kind['NetworkPolicy']['kfp-apiserver-hooks']['spec']
+    assert policy['podSelector'] == {'matchLabels': {'app': 'kfp-apiserver'}}
+    open_rule, hook_rule = policy['ingress']
+    assert open_rule == {'ports': [{'port': 8443, 'protocol': 'TCP'}]}
+    assert hook_rule['ports'] == [{'port': 8080, 'protocol': 'TCP'}]
+    (source,) = hook_rule['from']
+    assert source['namespaceSelector']['matchLabels'] == {
+        'kubernetes.io/metadata.name': 'metacontroller'
+    }
+    assert source['podSelector']['matchLabels'] == {
+        'app.kubernetes.io/name': 'metacontroller'
+    }
+    # Without the flag nothing needs metacontroller's CRD; the hook port and
+    # its Role are harmless and always present.
+    plain = multi_user()[2]
+    assert not any(
+        item['kind'] in ('DecoratorController', 'NetworkPolicy')
+        for item in plain
+    )
+    assert 'kfp-apiserver-tenants' in {
+        item['metadata']['name'] for item in plain if item['kind'] == 'Role'
+    }
+    with pytest.raises(ValueError, match='multi-user'):
+        module.resources(upstream, 'platform', 'ui:test', metacontroller=True)
+
+
+def test_tenant_bundle_is_the_hook_bundle():
+    """`--tenant` and the live hook copy the same sources the same way, so a
+    platform without metacontroller applies exactly what one with it gets."""
+    module, upstream, result = multi_user(mlflow=True)
+    platform = {
+        (item['kind'], item['metadata']['name']): item
+        for item in result
+        if item['metadata'].get('namespace') == 'platform'
+    }
+    tenants = module.tenants
+    sources = [
+        platform[(kind, name)]
+        for _, kind, name in tenants.SOURCES + tenants.OPTIONAL_SOURCES
+    ]
+    offline = module.tenant_resources(
+        upstream, 'platform', 'team-a', mlflow=True
+    )
+    assert offline[1:] == tenants.bundle(sources, 'platform', 'team-a')
+    assert [item['metadata']['name'] for item in offline[1:]] == [
+        name for _, _, name in tenants.SOURCES + tenants.OPTIONAL_SOURCES
+    ]
+    launcher = offline[-1]
+    assert launcher['kind'] == 'ConfigMap'
+    assert launcher['metadata'] == {
+        'name': 'kfp-launcher',
+        'namespace': 'team-a',
+    }
+    assert 'http://mlflow.platform:5000' in launcher['data']['plugins.mlflow']
