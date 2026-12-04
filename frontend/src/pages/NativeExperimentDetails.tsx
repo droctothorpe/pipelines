@@ -84,7 +84,7 @@ export default function NativeExperimentDetails() {
   const navigate = useNavigate();
   const client = useQueryClient();
   // Runs are paged on the server by experiment label; see runPage.
-  const inventory = useInventory({ runs: false });
+  const inventory = useInventory();
   const [tabSelection, setTabSelection] = useState<{ experimentId: string; index: number }>();
   const [selected, setSelected] = useState<string[]>([]);
   const [manager, setManager] = useState(false),

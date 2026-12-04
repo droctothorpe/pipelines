@@ -9,16 +9,21 @@ import {
   type ArgoNode,
   type ArgoMetadata,
 } from './Argo';
-import { listResources } from './ArgoResources';
-import { listUiRuns, listVersions } from './NativeUi';
+import { listResources, type NativeResource } from './ArgoResources';
+import {
+  listUiRunPage,
+  listVersions,
+  recentExperimentRuns,
+  resourceId,
+  type UiRun,
+} from './NativeUi';
 import { useNativeUi } from './NativeUiContext';
 /**
- * The namespace's inventories. Pages that page runs on the server pass
- * `runs: false`: the run inventory is the one list that grows without bound.
+ * The namespace's inventories, except runs: that is the one list that grows
+ * without bound, so every page reads runs as pages from Argo Server.
  */
-export function useInventory(options: { runs?: boolean } = {}) {
+export function useInventory() {
   const { namespace } = useNativeUi();
-  const withRuns = options.runs !== false;
   const pipelines = useQuery({
     refetchOnMount: 'always',
     queryKey: ['native', namespace, 'pipelines'],
@@ -37,12 +42,6 @@ export function useInventory(options: { runs?: boolean } = {}) {
     queryFn: ({ signal }) => listResources(namespace, 'experiments', signal),
     staleTime: 5000,
   });
-  const runs = useQuery({
-    queryKey: ['native', namespace, 'runs'],
-    queryFn: ({ signal }) => listUiRuns(namespace, signal),
-    refetchInterval: 5000,
-    enabled: withRuns,
-  });
   const schedules = useQuery({
     refetchOnMount: 'always',
     queryKey: ['native', namespace, 'schedules'],
@@ -53,16 +52,22 @@ export function useInventory(options: { runs?: boolean } = {}) {
     pipelines,
     versions,
     experiments,
-    runs,
     schedules,
-    error: pipelines.error || versions.error || experiments.error || runs.error || schedules.error,
+    error: pipelines.error || versions.error || experiments.error || schedules.error,
     pending:
-      pipelines.isPending ||
-      versions.isPending ||
-      experiments.isPending ||
-      (withRuns && runs.isPending) ||
-      schedules.isPending,
+      pipelines.isPending || versions.isPending || experiments.isPending || schedules.isPending,
   };
+}
+/** Each experiment's five newest active runs, as stock's experiment list showed them. */
+export function useExperimentRuns(experiments: NativeResource[] | undefined) {
+  const { namespace } = useNativeUi();
+  return useQuery({
+    refetchOnMount: 'always',
+    queryKey: ['native', namespace, 'experiment-runs', (experiments || []).map(resourceId)],
+    queryFn: ({ signal }) => recentExperimentRuns(namespace, experiments || [], 5, signal),
+    enabled: !!experiments,
+    staleTime: 5000,
+  });
 }
 export interface NativeArtifact {
   id: string;
@@ -77,11 +82,12 @@ export function useArtifactInventory(enabled = true) {
     enabled,
     staleTime: 30000,
     queryFn: async ({ signal }) => {
-      const runs = (await listUiRuns(namespace, signal)).sort((a, b) =>
-        (b.metadata.creationTimestamp || '').localeCompare(a.metadata.creationTimestamp || ''),
-      );
+      // The newest 50 runs of any storage state, as one Argo page. Argo lists
+      // live runs before archived ones, so a namespace with more than 50 live
+      // runs sees those rather than the strictly newest.
+      const page = await listUiRunPage(namespace, { pageSize: 50 }, signal);
       const collected = await Promise.all(
-        runs.slice(0, 50).map(async (entry) => {
+        page.runs.map(async (entry: UiRun) => {
           const run = await getArgoWorkflow(entry, signal);
           const nodes = Object.values(run.status?.nodes || {}).filter(hasArgoMetadata);
           return (
@@ -105,7 +111,7 @@ export function useArtifactInventory(enabled = true) {
         const key = `${entry.artifact.producer.run}/${entry.artifact.producer.task}/${entry.artifact.port}/${entry.artifact.uri}`;
         if (!unique.has(key)) unique.set(key, entry);
       }
-      return { items: [...unique.values()], truncated: runs.length > 50 };
+      return { items: [...unique.values()], truncated: !!page.next };
     },
   });
 }

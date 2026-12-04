@@ -387,7 +387,7 @@ export function NativeNewRun() {
           serviceAccount,
           selectedRoot,
         );
-        await client.invalidateQueries({ queryKey: ['native', namespace, 'runs'] });
+        await client.invalidateQueries({ queryKey: ['native', namespace, 'runs-page'] });
         navigate(runHref(run));
       }
     } catch (error) {

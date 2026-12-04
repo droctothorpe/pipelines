@@ -50,9 +50,11 @@ oldest-first default read from the tail after a count), `_native._runs_from_argo
 and `NativeUi.listUiRunPage` fetch one page of the merged live/archived list by
 offset, and `components/NativeTable.tsx`'s `PagedTable` renders it. Anything
 else (display-name search, run state, other sorts, the archived view with an
-archived experiment) falls back to the inventory walk; `useInventory({ runs:
-false })` keeps the paged pages from loading it. `getUiRun` reads one run from
-the live metadata index or the archive by uid.
+archived experiment) falls back to the inventory walk. `useInventory` does not
+load runs at all: the experiments list reads each experiment's newest runs as
+one page per experiment (`recentExperimentRuns`), the artifacts page one page of
+the 50 newest, and `getUiRun` one run from the live metadata index or the
+archive by uid.
 
 Tenant onboarding is stock's metacontroller pattern: `apiserver/tenants.py` is a
 DecoratorController sync hook on namespaces labelled

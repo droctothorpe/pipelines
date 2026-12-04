@@ -212,8 +212,10 @@ stock's default oldest-first order is read from the tail after one count. Argo
 orders live workflows before archived rows, each newest first. A display-name
 search, a run-state filter, a sort by another column, and the archived view
 while an experiment is archived still read the whole inventory, as does a
-client talking to Kubernetes directly. `test/scale/` seeds an archive and
-measures both clients.
+client talking to Kubernetes directly. The UI's experiments list asks for one
+page per experiment for its "Last 5 runs" column, and the artifacts page for
+one page of the 50 newest runs; no page loads the whole run list when it opens.
+`test/scale/` seeds an archive and measures both clients.
 
 A `PipelineVersion`'s `spec` is the compiled Argo WorkflowSpec itself. Runs and
 CronWorkflows are submitted with that spec inline, so no WorkflowTemplate object
@@ -564,8 +566,8 @@ Entry sources must be `inline` or the URI of a sibling output artifact of the sa
 since the UI reads artifacts through Argo Server rather than the object store directly.
 TensorBoard entries show the log directory; no viewer pods are launched.
 
-Resource discovery follows native continuation tokens; table search, sorting and
-pagination operate on the namespace inventory in the browser. The global artifact
+Resource discovery follows native continuation tokens; runs are paged by Argo
+Server, and the other tables search, sort and page their inventory in the browser. The global artifact
 list covers the 50 most recent runs, with an explicit truncation notice, and
 comparison is limited to five selected runs. Lineage is derived from declared task
 inputs/outputs and producer metadata. There is no global artifact index, migration service, new

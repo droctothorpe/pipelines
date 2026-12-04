@@ -25,7 +25,7 @@ import { formatTaskElapsed } from 'src/lib/v2/RunTaskTiming';
 import { formatDateString } from 'src/lib/UiUtils';
 import { argoStaticView, type ArgoManifest } from 'src/lib/ArgoGraph';
 import { useNativeUi } from 'src/lib/NativeUiContext';
-import { useInventory, useArtifactInventory } from 'src/lib/NativeQueries';
+import { useInventory, useArtifactInventory, useExperimentRuns } from 'src/lib/NativeQueries';
 import type { NativeResource } from 'src/lib/ArgoResources';
 import type { ListRequest } from 'src/lib/NativeViewTypes';
 import { scheduleTrigger } from 'src/lib/NativeScheduling';
@@ -202,9 +202,7 @@ export function NativeListPage({
   const { namespace, fail, confirm } = useNativeUi();
   const navigate = useNavigate();
   const client = useQueryClient();
-  // The runs page pages on the server; the inventory it would walk is the one
-  // list that grows without bound.
-  const inventory = useInventory({ runs: kind !== 'runs' });
+  const inventory = useInventory();
   const artifacts = useArtifactInventory(kind === 'artifacts');
   // Runs the paged table has shown, for the actions on selected rows.
   const [seenRuns, setSeenRuns] = useState(new Map<string, UiRun>());
@@ -214,8 +212,13 @@ export function NativeListPage({
   const versions = inventory.versions.data || [],
     pipelines = inventory.pipelines.data || [],
     experiments = inventory.experiments.data || [],
-    runs = inventory.runs.data || [],
     schedules = inventory.schedules.data || [];
+  // The "Last 5 runs" column: one Argo page per experiment, not the inventory.
+  const experimentRuns = useExperimentRuns(
+    kind === 'experiments' && !archived
+      ? experiments.filter((exp) => !isExperimentArchived(exp))
+      : undefined,
+  );
   const refresh = async () => {
     await client.invalidateQueries({ queryKey: ['native', namespace] });
   };
@@ -223,7 +226,7 @@ export function NativeListPage({
   // by a moment, so a single refetch may still show what was just removed.
   // Refetch until the removed identities are gone, bounded.
   const gone = (ids: string[]) =>
-    !(['pipelines', 'versions', 'experiments', 'runs', 'schedules'] as const).some((kind) =>
+    !(['pipelines', 'versions', 'experiments', 'schedules'] as const).some((kind) =>
       (
         (client.getQueryData(['native', namespace, kind]) as NativeResource[] | undefined) || []
       ).some((entry) => ids.includes(entry.metadata.uid || '') || ids.includes(resourceId(entry))),
@@ -254,7 +257,7 @@ export function NativeListPage({
     rows: NativeRow[],
     actions: ToolbarActionMap = {};
   const selectedRuns = selected
-    .map((uid) => seenRuns.get(uid) || runs.find((run) => run.metadata.uid === uid))
+    .map((uid) => seenRuns.get(uid))
     .filter((run): run is UiRun => !!run);
   const remember = (shown: UiRun[]) => {
     setSeenRuns((seen) => {
@@ -283,6 +286,22 @@ export function NativeListPage({
       archived,
     });
     return { rows: runRows(remember(page.runs), versions, experiments), next: page.next };
+  };
+  // An expanded experiment's runs, paged the same way, without the Experiment column.
+  const experimentRunPage = (experiment: NativeResource) => async (request: ListRequest) => {
+    const page = await listUiRunPage(namespace, {
+      pageSize: request.pageSize || 10,
+      pageToken: request.pageToken,
+      archived,
+      experiment,
+    });
+    return {
+      rows: runRows(remember(page.runs), versions, experiments).map((row) => ({
+        ...row,
+        otherFields: row.otherFields.filter((_, index) => index !== 3),
+      })),
+      next: page.next,
+    };
   };
   const none = !selected.length;
   const confirmRuns = (deleting: boolean) =>
@@ -386,11 +405,7 @@ export function NativeListPage({
     };
   } else if (kind === 'runs') {
     columns = runColumns;
-    rows = runRows(
-      runs.filter((run) => isRunArchived(run) === archived),
-      versions,
-      experiments,
-    );
+    rows = []; // the page comes from Argo Server; see runPage
     actions = archived
       ? {
           restore: action(
@@ -447,11 +462,7 @@ export function NativeListPage({
         created: exp.metadata.creationTimestamp,
         sortValues: {
           last_run_created_at:
-            runs
-              .filter((run) => resourceMatches(exp, run.metadata.labels?.[EXPERIMENT]))
-              .map((run) => run.metadata.creationTimestamp || '')
-              .sort()
-              .at(-1) || '',
+            experimentRuns.data?.get(resourceId(exp))?.[0]?.metadata.creationTimestamp || '',
         },
         expandState: expanded.includes(resourceId(exp))
           ? ExpandState.EXPANDED
@@ -461,27 +472,16 @@ export function NativeListPage({
           description(exp),
           expanded.includes(resourceId(exp)) ? null : (
             <div className={commonCss.flex}>
-              {runs
-                .filter(
-                  (run) =>
-                    !isRunArchived(run) && resourceMatches(exp, run.metadata.labels?.[EXPERIMENT]),
-                )
-                .sort((a, b) =>
-                  (b.metadata.creationTimestamp || '').localeCompare(
-                    a.metadata.creationTimestamp || '',
-                  ),
-                )
-                .slice(0, 5)
-                .map((run) => (
-                  <Link
-                    key={run.metadata.uid}
-                    to={runHref(run)}
-                    style={{ marginRight: 8 }}
-                    title={displayName(run)}
-                  >
-                    {statusToIcon(runState(run))}
-                  </Link>
-                ))}
+              {(experimentRuns.data?.get(resourceId(exp)) || []).map((run) => (
+                <Link
+                  key={run.metadata.uid}
+                  to={runHref(run)}
+                  style={{ marginRight: 8 }}
+                  title={displayName(run)}
+                >
+                  {statusToIcon(runState(run))}
+                </Link>
+              ))}
             </div>
           ),
         ].slice(0, archived ? 2 : 3),
@@ -688,22 +688,10 @@ export function NativeListPage({
                     filterLabel='Filter pipeline versions'
                   />
                 ) : (
-                  <NativeTable
-                    rows={runRows(
-                      runs.filter(
-                        (run) =>
-                          isRunArchived(run) === archived &&
-                          resourceMatches(
-                            experiments.find((exp) => resourceId(exp) === row.id)!,
-                            run.metadata.labels?.[EXPERIMENT],
-                          ),
-                      ),
-                      versions,
-                      experiments,
-                    ).map((run) => ({
-                      ...run,
-                      otherFields: run.otherFields.filter((_, index) => index !== 3),
-                    }))}
+                  <PagedTable
+                    key={row.id}
+                    page={experimentRunPage(experiments.find((exp) => resourceId(exp) === row.id)!)}
+                    pageKey={['native', namespace, 'runs-page', row.id, archived]}
                     columns={runColumns.filter((column) => column.label !== 'Experiment')}
                     selected={archived ? [] : selected}
                     select={archived ? undefined : setSelected}

@@ -117,13 +117,32 @@ export interface RunPageRequest {
   pageSize: number;
   /** Argo's offset token from the previous page; empty for the first. */
   pageToken?: string;
-  archived: boolean;
+  /** Which storage state to list; omitted, every run counts. */
+  archived?: boolean;
   experiment?: NativeResource;
 }
 export interface RunPage {
   runs: UiRun[];
   next: string;
   total: number;
+}
+/** What every page in a namespace needs: which experiments are archived, and which runs the engine still holds. */
+interface RunPageContext {
+  archivedExperiments: Set<string | undefined>;
+  liveIndex: Map<string | undefined, ArgoWorkflow['metadata']>;
+}
+async function runPageContext(namespace: string, signal?: AbortSignal): Promise<RunPageContext> {
+  // Liveness comes from the engine's own metadata index, not from whether
+  // Argo Server's informer has caught up with a relabelled workflow: the
+  // storage-state actions must name a workflow that still exists.
+  const [experiments, liveMetadata] = await Promise.all([
+    listResources(namespace, 'experiments', signal),
+    liveWorkflowMetadata(namespace, signal),
+  ]);
+  return {
+    archivedExperiments: archivedExperimentIds(experiments),
+    liveIndex: new Map(liveMetadata.map((run) => [run.metadata.uid, run.metadata])),
+  };
 }
 /**
  * One page of runs from Argo Server's merged live/archived list, which pages
@@ -138,15 +157,14 @@ export async function listUiRunPage(
   request: RunPageRequest,
   signal?: AbortSignal,
 ): Promise<RunPage> {
-  // Liveness comes from the engine's own metadata index, not from whether
-  // Argo Server's informer has caught up with a relabelled workflow: the
-  // storage-state actions must name a workflow that still exists.
-  const [experiments, liveMetadata] = await Promise.all([
-    listResources(namespace, 'experiments', signal),
-    liveWorkflowMetadata(namespace, signal),
-  ]);
-  const archivedExperiments = archivedExperimentIds(experiments);
-  const liveIndex = new Map(liveMetadata.map((run) => [run.metadata.uid, run.metadata]));
+  return pageRuns(namespace, request, await runPageContext(namespace, signal), signal);
+}
+async function pageRuns(
+  namespace: string,
+  request: RunPageRequest,
+  { archivedExperiments, liveIndex }: RunPageContext,
+  signal?: AbortSignal,
+): Promise<RunPage> {
   const offset = Number(request.pageToken || 0);
   if (request.archived && archivedExperiments.size) {
     const all = (await listUiRuns(namespace, signal))
@@ -167,7 +185,7 @@ export async function listUiRunPage(
       `${EXPERIMENT} in (${[request.experiment.metadata.uid, request.experiment.metadata.name].filter(Boolean).join(',')})`,
     );
   if (request.archived) selectors.push(`${STORAGE_STATE}=ARCHIVED`);
-  else {
+  else if (request.archived === false) {
     selectors.push(`${STORAGE_STATE}!=ARCHIVED`);
     if (archivedExperiments.size)
       selectors.push(`${EXPERIMENT} notin (${[...archivedExperiments].filter(Boolean).join(',')})`);
@@ -196,6 +214,32 @@ export async function listUiRunPage(
     next: result.metadata?.continue || '',
     total: offset + (result.items || []).length + (result.metadata?.remainingItemCount || 0),
   };
+}
+/**
+ * The newest active runs of each experiment, by experiment id: one Argo page
+ * per experiment, as stock's experiment list requested, with the namespace
+ * lookups shared. Argo lists live runs first, so each list is re-sorted.
+ */
+export async function recentExperimentRuns(
+  namespace: string,
+  experiments: NativeResource[],
+  count: number,
+  signal?: AbortSignal,
+): Promise<Map<string, UiRun[]>> {
+  const context = await runPageContext(namespace, signal);
+  const pages = await Promise.all(
+    experiments.map((experiment) =>
+      pageRuns(namespace, { pageSize: count, archived: false, experiment }, context, signal),
+    ),
+  );
+  return new Map(
+    experiments.map((experiment, index) => [
+      resourceId(experiment),
+      pages[index].runs.sort((a, b) =>
+        (b.metadata.creationTimestamp || '').localeCompare(a.metadata.creationTimestamp || ''),
+      ),
+    ]),
+  );
 }
 export async function listUiRuns(namespace: string, signal?: AbortSignal): Promise<UiRun[]> {
   const [liveMetadata, summaries, experiments] = await Promise.all([

@@ -7,6 +7,7 @@ import {
   getUiRun,
   listUiRunPage,
   listUiRuns,
+  recentExperimentRuns,
   retryRun,
   restoreRun,
   setExperimentStorage,
@@ -806,5 +807,85 @@ describe('server-paged run listing (U43)', () => {
     expect(old.live).toBe(false);
     expect(old.storageState).toBe('ARCHIVED');
     await expect(getUiRun('team', 'gone')).rejects.toThrow('Run not found in this namespace');
+  });
+});
+
+describe('experiment and artifact listings stay off the inventory (U43)', () => {
+  const page = (items: unknown[], remaining = 0, next = '') => ({
+    metadata: { remainingItemCount: remaining, ...(next ? { continue: next } : {}) },
+    items,
+  });
+  const row = (uid: string, experiment: string, created: string) => ({
+    metadata: {
+      name: uid,
+      namespace: 'team',
+      uid,
+      labels: { 'pipelines.kubeflow.org/experiment': experiment },
+      creationTimestamp: created,
+    },
+    status: { phase: 'Succeeded' },
+  });
+  const experiments = [
+    { metadata: { name: 'a', uid: 'a-uid', namespace: 'team' }, spec: {} },
+    { metadata: { name: 'b', uid: 'b-uid', namespace: 'team' }, spec: {} },
+  ];
+  it('reads each experiment’s newest runs as one Argo page, sharing the namespace lookups', async () => {
+    const calls: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (path: string) => {
+        calls.push(path);
+        if (path.includes('/experiments')) return response({ items: experiments });
+        if (path.startsWith('/kubernetes/apis/argoproj.io')) return response({ items: [] });
+        const selector = new URLSearchParams(path.split('?')[1]).get('listOptions.labelSelector')!;
+        const experiment = /experiment in \((\w+)-uid/.exec(selector)![1];
+        return response(
+          page(
+            [
+              row(`${experiment}-old`, `${experiment}-uid`, '2026-01-01T00:00:00Z'),
+              row(`${experiment}-new`, `${experiment}-uid`, '2026-02-01T00:00:00Z'),
+            ],
+            3,
+            '2',
+          ),
+        );
+      }),
+    );
+    const recent = await recentExperimentRuns('team', experiments as never, 5);
+    expect([...recent.keys()]).toEqual(['a-uid', 'b-uid']);
+    expect(recent.get('a-uid')!.map((run) => run.metadata.uid)).toEqual(['a-new', 'a-old']);
+    expect(recent.get('b-uid')!.every((run) => !run.live && run.storageState === 'AVAILABLE')).toBe(
+      true,
+    );
+    expect(calls.filter((path) => path.includes('/experiments'))).toHaveLength(1);
+    expect(calls.filter((path) => path.startsWith('/kubernetes/apis/argoproj.io'))).toHaveLength(1);
+    const lists = calls
+      .filter((path) => path.includes('/argo/api/v1/workflows/team'))
+      .map((path) => new URLSearchParams(path.split('?')[1]));
+    expect(lists.map((query) => query.get('listOptions.labelSelector'))).toEqual([
+      'pipelines.kubeflow.org/pipeline,pipelines.kubeflow.org/experiment in (a-uid,a),pipelines.kubeflow.org/storage-state!=ARCHIVED',
+      'pipelines.kubeflow.org/pipeline,pipelines.kubeflow.org/experiment in (b-uid,b),pipelines.kubeflow.org/storage-state!=ARCHIVED',
+    ]);
+    expect(lists.map((query) => query.get('listOptions.limit'))).toEqual(['5', '5']);
+  });
+  it('pages runs of every storage state when the request names none', async () => {
+    const calls: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (path: string) => {
+        calls.push(path);
+        if (path.includes('/experiments')) return response({ items: [] });
+        if (path.startsWith('/kubernetes/apis/argoproj.io')) return response({ items: [] });
+        return response(page([row('r1', 'a-uid', '2026-01-01T00:00:00Z')], 60, '50'));
+      }),
+    );
+    const result = await listUiRunPage('team', { pageSize: 50 });
+    expect(result.runs.map((run) => run.metadata.uid)).toEqual(['r1']);
+    expect(result.next).toBe('50');
+    const query = new URLSearchParams(
+      calls.find((path) => path.includes('/argo/api/v1/workflows/team'))!.split('?')[1],
+    );
+    expect(query.get('listOptions.labelSelector')).toBe('pipelines.kubeflow.org/pipeline');
+    expect(query.get('listOptions.limit')).toBe('50');
   });
 });

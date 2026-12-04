@@ -12,16 +12,41 @@ import {
   archiveRun,
   deleteArchivedRun,
   deleteNativeResource,
+  listUiRunPage,
+  listUiRuns,
   restoreRun,
 } from 'src/lib/NativeUi';
 import { VERSION_NAME } from 'src/lib/NativeImport';
 import { NativeListPage, NativePipelineDetails } from './NativePages';
 
 const mocks = vi.hoisted(() => ({ inventory: undefined as any }));
-vi.mock('src/lib/NativeQueries', () => ({
-  useInventory: () => mocks.inventory,
-  useArtifactInventory: () => ({ isPending: false, data: [] }),
-}));
+vi.mock('src/lib/NativeQueries', async () => {
+  const actual = await vi.importActual<typeof import('src/lib/NativeUi')>('src/lib/NativeUi');
+  const newestFirst = (a: any, b: any) =>
+    (b.metadata.creationTimestamp || '').localeCompare(a.metadata.creationTimestamp || '');
+  return {
+    useInventory: () => mocks.inventory,
+    useArtifactInventory: () => ({ isPending: false, data: [] }),
+    // Each experiment's five newest active runs, as recentExperimentRuns serves them.
+    useExperimentRuns: (experiments?: any[]) => ({
+      data:
+        experiments &&
+        new Map(
+          experiments.map((experiment) => [
+            actual.resourceId(experiment),
+            (mocks.inventory.runs.data as any[])
+              .filter(
+                (run) =>
+                  !actual.isRunArchived(run) &&
+                  actual.resourceMatches(experiment, run.metadata.labels?.[actual.EXPERIMENT]),
+              )
+              .sort(newestFirst)
+              .slice(0, 5),
+          ]),
+        ),
+    }),
+  };
+});
 vi.mock('src/lib/NativeUi', async (original) => {
   const actual = await original<typeof import('src/lib/NativeUi')>();
   return {
@@ -31,11 +56,16 @@ vi.mock('src/lib/NativeUi', async (original) => {
     deleteArchivedRun: vi.fn(async () => undefined),
     deleteNativeResource: vi.fn(async () => undefined),
     // The paged run list, served from the test's inventory the way Argo
-    // Server would: newest first, by offset.
+    // Server would: newest first, by offset, by experiment label.
     listUiRuns: vi.fn(async () => mocks.inventory.runs.data),
     listUiRunPage: vi.fn(async (_namespace: string, request: any) => {
       const all = (mocks.inventory.runs.data as any[])
-        .filter((run) => actual.isRunArchived(run) === request.archived)
+        .filter(
+          (run) =>
+            (request.archived === undefined || actual.isRunArchived(run) === request.archived) &&
+            (!request.experiment ||
+              actual.resourceMatches(request.experiment, run.metadata.labels?.[actual.EXPERIMENT])),
+        )
         .sort((a, b) =>
           (b.metadata.creationTimestamp || '').localeCompare(a.metadata.creationTimestamp || ''),
         );
@@ -547,8 +577,14 @@ describe('experiment list', () => {
     await act(async () => {
       fireEvent.click(within(row as HTMLElement).getByRole('button', { name: 'Expand' }));
     });
-    expect(screen.getByRole('link', { name: 'mine' })).toBeInTheDocument();
+    expect(await screen.findByRole('link', { name: 'mine' })).toBeInTheDocument();
     expect(screen.queryByRole('link', { name: 'other' })).toBeNull();
+    // The expanded runs are a page by experiment label, not the inventory.
+    expect(vi.mocked(listUiRuns)).not.toHaveBeenCalled();
+    expect(vi.mocked(listUiRunPage).mock.calls.at(-1)![1]).toMatchObject({
+      archived: false,
+      experiment: { metadata: { uid: 'exp-id' } },
+    });
     expect(screen.queryByText('Experiment', { selector: '[title="Experiment"]' })).toBeNull();
   });
 
@@ -566,6 +602,7 @@ describe('experiment list', () => {
     await act(async () => {
       fireEvent.click(within(row as HTMLElement).getByRole('button', { name: 'Expand' }));
     });
+    await screen.findByRole('link', { name: 'one' });
     await selectRow('uid-one');
     expect(button('Clone run')).toBeEnabled();
     await selectRow('uid-two');
