@@ -216,11 +216,11 @@ kubectl --context "$context" -n "$profile" get rolebinding namespaceAdmin
 # The hook's bundle arrives through metacontroller; the repository ConfigMap is
 # the last item it emits.
 for _ in $(seq 1 60); do
-  if kubectl --context "$context" -n "$profile" get configmap artifact-repositories serviceaccount argo-workflow >/dev/null 2>&1; then break; fi
+  if kubectl --context "$context" -n "$profile" get configmap/artifact-repositories serviceaccount/argo-workflow >/dev/null 2>&1; then break; fi
   sleep 2
 done
-kubectl --context "$context" -n "$profile" get configmap artifact-repositories serviceaccount argo-workflow secret my-minio-cred rolebinding kfp-cache configmap kfp-launcher
-kubectl --context "$context" -n "$profile" get configmap artifact-repositories -o jsonpath='{.metadata.ownerReferences[0].kind}/{.metadata.ownerReferences[0].name}{"\n"}'
+kubectl --context "$context" -n "$profile" get configmap/artifact-repositories serviceaccount/argo-workflow secret/my-minio-cred rolebinding/kfp-cache configmap/kfp-launcher
+kubectl --context "$context" -n "$profile" get configmap/artifact-repositories -o jsonpath='{.metadata.ownerReferences[0].kind}/{.metadata.ownerReferences[0].name}{"\n"}'
 kubectl --context "$context" -n "$profile" apply -f - <<MANIFEST
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
