@@ -1454,3 +1454,34 @@ def test_tenant_hook_listener_serves_only_the_hook():
     finally:
         bare.shutdown()
         bare.server_close()
+
+
+# -- the database connection
+
+EXPERIMENTS = store.RESOURCES['experiments']
+
+
+def test_store_reconnects_after_the_database_goes_away(tmp_path):
+    """A PostgreSQL restart closes the server's one connection; requests
+    reconnect instead of failing until the pod restarts (seen after the
+    deployment acceptance test's full-stack restart)."""
+    object_store = store.Store(f'sqlite:///{tmp_path}/kfp.db')
+    object_store.create(EXPERIMENTS, 'team', experiment('e1'))
+    # The database went away.
+    object_store.database.connection.close()
+    listed = object_store.list(EXPERIMENTS, 'team')
+    assert [item['metadata']['name'] for item in listed['items']] == ['e1']
+    # A connection lost inside a transaction is not retried half-way: the
+    # error surfaces, the transaction is over and the next request reconnects.
+    with pytest.raises(Exception, match='closed database'):
+        with object_store.database.transaction() as db:
+            db.execute('SELECT 1')
+            db.connection.close()
+            db.execute('SELECT 1')
+    assert object_store.database.connection is None
+    assert object_store.database.in_transaction is False
+    object_store.create(EXPERIMENTS, 'team', experiment('e2'))
+    assert [
+        item['metadata']['name']
+        for item in object_store.list(EXPERIMENTS, 'team')['items']
+    ] == ['e1', 'e2']

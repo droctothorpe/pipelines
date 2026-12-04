@@ -5,7 +5,9 @@ way every pipeline reaches the native stack, and print the version's object
 name for scripts (the browser suite's ``ARGO_VERSION_NAME``)."""
 
 import argparse
+import contextlib
 import os
+import sys
 import uuid
 
 import kfp
@@ -24,14 +26,17 @@ def main():
     client = kfp.Client(
         host=args.host, namespace=args.namespace, existing_token=args.token
     )
-    pipeline = client.upload_pipeline(
-        args.package,
-        pipeline_name=f'{args.name} {uuid.uuid4().hex[:8]}',
-        namespace=args.namespace,
-    )
-    version = client.list_pipeline_versions(
-        pipeline.pipeline_id
-    ).pipeline_versions[0]
+    # The client prints stock's "Pipeline details" link; stdout is reserved
+    # for the version name a shell capture reads.
+    with contextlib.redirect_stdout(sys.stderr):
+        pipeline = client.upload_pipeline(
+            args.package,
+            pipeline_name=f'{args.name} {uuid.uuid4().hex[:8]}',
+            namespace=args.namespace,
+        )
+        version = client.list_pipeline_versions(
+            pipeline.pipeline_id
+        ).pipeline_versions[0]
     print(version.name)
 
 

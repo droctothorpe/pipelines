@@ -200,7 +200,9 @@ and stores objects. Label selectors, `limit`/`continue` paging, optimistic
 `resourceVersion` updates, JSON/merge patches and UID-preconditioned deletes work;
 `watch` is refused (list and poll). `--api-database-url` points the server at a
 PostgreSQL or MySQL database (default: the quick-start PostgreSQL through the
-`argo-postgres-config` Secret); SQLite serves tests.
+`argo-postgres-config` Secret); SQLite serves tests. The server holds one
+connection and reconnects when the database restarts, so a database rollout
+costs at most the request that found the connection gone.
 
 A `PipelineVersion`'s `spec` is the compiled Argo WorkflowSpec itself. Runs and
 CronWorkflows are submitted with that spec inline, so no WorkflowTemplate object

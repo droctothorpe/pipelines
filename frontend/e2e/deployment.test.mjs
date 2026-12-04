@@ -6,7 +6,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import { chromium } from 'playwright';
-import { boundArtifactAnnotations } from './live.mjs';
+// The shared connect handles token and single-user proxies alike.
+import { authMode, boundArtifactAnnotations, connect } from './live.mjs';
 
 const context = process.env.ARGO_CONTEXT || 'orbstack';
 const namespace = process.env.ARGO_NAMESPACE || 'kfp-argo';
@@ -67,12 +68,6 @@ const metadataPath = (run, node, archived = false) =>
   archived
     ? `/argo/artifact-files/${namespace}/archived-workflows/${run.metadata.uid}/${node.id}/outputs/kfp-metadata`
     : `/argo/artifacts/${namespace}/${run.metadata.name}/${node.id}/kfp-metadata`;
-async function connect(page, token) {
-  await page.getByLabel('Kubernetes bearer token').fill(token);
-  await page.getByRole('button', { name: 'Connect', exact: true }).click();
-  await page.getByRole('dialog').waitFor({ state: 'hidden' });
-  await page.locator('#sideNav').waitFor();
-}
 async function go(page, path) {
   await page.evaluate((path) => {
     window.location.hash = path;
@@ -215,6 +210,12 @@ test(
             'json',
           ]),
         );
+        // Task pods only: a namespace with run plugins configured adds the
+        // plugin hook pods (the start hook and Argo's onExit node) to every run.
+        pods.items = pods.items.filter((pod) => {
+          const node = pod.metadata.annotations?.['workflows.argoproj.io/node-name'] || '';
+          return !node.includes('.hooks.') && !node.endsWith('.onExit');
+        });
         assert.equal(pods.items.length, index ? 2 : 3);
         for (const pod of pods.items) {
           assert.deepEqual(pod.spec.containers.map((container) => container.name).sort(), [
@@ -346,29 +347,34 @@ test(
           ),
         'approval gate',
       );
-      await page.reload();
-      await connect(page, reader);
-      await openTask(page, gate, 'approval');
-      await page.getByRole('button', { name: 'Resume', exact: true }).click();
-      // Kubernetes forbids the update either way; Argo Server 4.1 maps that
-      // to 403, 4.0.x reports it as 500 (gRPC Internal).
-      await page
-        .getByText(/Argo request failed \((403|500)\)/)
-        .first()
-        .waitFor();
-      assert.equal((await json(workflowUrl(gate.metadata.name))).status.phase, 'Running');
-      await page.getByRole('button', { name: 'OK', exact: true }).click();
-      await page.locator('#experimentsBtn').click();
-      await page.getByRole('button', { name: 'Create experiment', exact: true }).click();
-      await page.getByLabel('Experiment name', { exact: false }).fill('Denied experiment');
-      await page.getByRole('button', { name: 'Next', exact: true }).click();
-      await page
-        .getByText(/Argo request failed \(403\)/)
-        .first()
-        .waitFor();
-      await page.screenshot({ path: '/tmp/kfp-argo-denied.png', fullPage: true });
-      await page.reload();
-      await connect(page, editor);
+      // A reader is refused by Kubernetes RBAC where the proxy forwards the
+      // browser's token; a single-user proxy acts with its own account, and
+      // the multi-user suite covers per-user authorization.
+      if ((await authMode()) === 'token') {
+        await page.reload();
+        await connect(page, reader);
+        await openTask(page, gate, 'approval');
+        await page.getByRole('button', { name: 'Resume', exact: true }).click();
+        // Kubernetes forbids the update either way; Argo Server 4.1 maps that
+        // to 403, 4.0.x reports it as 500 (gRPC Internal).
+        await page
+          .getByText(/Argo request failed \((403|500)\)/)
+          .first()
+          .waitFor();
+        assert.equal((await json(workflowUrl(gate.metadata.name))).status.phase, 'Running');
+        await page.getByRole('button', { name: 'OK', exact: true }).click();
+        await page.locator('#experimentsBtn').click();
+        await page.getByRole('button', { name: 'Create experiment', exact: true }).click();
+        await page.getByLabel('Experiment name', { exact: false }).fill('Denied experiment');
+        await page.getByRole('button', { name: 'Next', exact: true }).click();
+        await page
+          .getByText(/Argo request failed \(403\)/)
+          .first()
+          .waitFor();
+        await page.screenshot({ path: '/tmp/kfp-argo-denied.png', fullPage: true });
+        await page.reload();
+        await connect(page, editor);
+      }
       await openTask(page, gate, 'approval');
       await page.getByRole('button', { name: 'Resume', exact: true }).click();
       await completed(gate.metadata.name);
@@ -429,7 +435,9 @@ test(
       await waitFor(
         async () =>
           !(
-            await json(`/kubernetes/apis/pipelines.kubeflow.org/v1alpha1/namespaces/${namespace}/experiments`)
+            await json(
+              `/kubernetes/apis/pipelines.kubeflow.org/v1alpha1/namespaces/${namespace}/experiments`,
+            )
           ).items.some((item) => item.metadata.uid === experiment.metadata.uid),
         'experiment deletion',
       );
@@ -472,11 +480,14 @@ test(
         !paths.some((path) => /^\/(apis|api|system|k8s)\//.test(path)),
         'Unexpected KFP backend request',
       );
+      // The whole stack: Argo, its stores, the UI and the pipelines API server.
+      // MLflow is the optional --mlflow demo tracking server.
       assert.deepEqual(
         JSON.parse(kubectl(['get', 'deployments', '-o', 'json']))
           .items.map((item) => item.metadata.name)
+          .filter((name) => name !== 'mlflow')
           .sort(),
-        ['argo-server', 'kfp-argo-ui', 'minio', 'postgres', 'workflow-controller'],
+        ['argo-server', 'kfp-apiserver', 'kfp-argo-ui', 'minio', 'postgres', 'workflow-controller'],
       );
       report.result = 'passed';
       await writeFile('/tmp/kfp-argo-deployment-evidence.json', JSON.stringify(report, null, 2));

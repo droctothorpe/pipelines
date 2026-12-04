@@ -13,11 +13,14 @@ import base64
 import copy
 import datetime
 import json
+import logging
 import re
 import threading
 import uuid
 from dataclasses import dataclass
 from urllib.parse import unquote, urlsplit
+
+log = logging.getLogger('kfp-apiserver.store')
 
 GROUP = 'pipelines.kubeflow.org'
 VERSION = 'v1alpha1'
@@ -269,6 +272,10 @@ class Dialect:
     def integrity_error(self):
         raise NotImplementedError
 
+    def connection_errors(self):
+        """The driver's errors for a connection that has gone away."""
+        raise NotImplementedError
+
 
 class Sqlite(Dialect):
     def connect(self, url):
@@ -287,6 +294,12 @@ class Sqlite(Dialect):
 
         return sqlite3.IntegrityError
 
+    def connection_errors(self):
+        import sqlite3
+
+        # A closed connection: "Cannot operate on a closed database".
+        return (sqlite3.ProgrammingError,)
+
 
 class Postgres(Dialect):
     placeholder = '%s'
@@ -302,6 +315,13 @@ class Postgres(Dialect):
         import psycopg
 
         return psycopg.errors.IntegrityError
+
+    def connection_errors(self):
+        import psycopg
+
+        # "the connection is closed", "server closed the connection
+        # unexpectedly" after a PostgreSQL restart.
+        return (psycopg.OperationalError, psycopg.InterfaceError)
 
 
 class Mysql(Dialect):
@@ -329,6 +349,11 @@ class Mysql(Dialect):
 
         return pymysql.err.IntegrityError
 
+    def connection_errors(self):
+        import pymysql
+
+        return (pymysql.err.OperationalError, pymysql.err.InterfaceError)
+
 
 def dialect_for(url):
     scheme = urlsplit(url).scheme
@@ -346,11 +371,30 @@ class Database:
     every driver's transaction semantics identical."""
 
     def __init__(self, url):
+        self.url = url
         self.dialect = dialect_for(url)
         self.connection = self.dialect.connect(url)
         self.lock = threading.RLock()
+        self.in_transaction = False
 
     def execute(self, statement, parameters=()):
+        if self.connection is None:
+            self.connection = self.dialect.connect(self.url)
+        try:
+            return self._run(statement, parameters)
+        except self.dialect.connection_errors():
+            # The database went away (a restart): drop the connection. A
+            # statement outside a transaction is retried on a new one; inside
+            # one the error surfaces, since the transaction's earlier
+            # statements are gone with the connection.
+            self.connection = None
+            if self.in_transaction:
+                raise
+            log.warning('database connection lost; reconnecting')
+            self.connection = self.dialect.connect(self.url)
+            return self._run(statement, parameters)
+
+    def _run(self, statement, parameters):
         cursor = self.connection.cursor()
         cursor.execute(self.dialect.sql(statement), tuple(parameters))
         return cursor
@@ -365,13 +409,21 @@ class _Transaction:
 
     def __enter__(self):
         self.database.lock.acquire()
-        self.database.execute('BEGIN')
+        try:
+            self.database.execute('BEGIN')
+        except BaseException:
+            self.database.lock.release()
+            raise
+        self.database.in_transaction = True
         return self.database
 
     def __exit__(self, kind, value, traceback):
         try:
-            self.database.execute('ROLLBACK' if kind else 'COMMIT')
+            # A lost connection took the transaction with it.
+            if self.database.connection is not None:
+                self.database.execute('ROLLBACK' if kind else 'COMMIT')
         finally:
+            self.database.in_transaction = False
             self.database.lock.release()
 
 
