@@ -204,6 +204,17 @@ PostgreSQL or MySQL database (default: the quick-start PostgreSQL through the
 connection and reconnects when the database restarts, so a database rollout
 costs at most the request that found the connection gone.
 
+Run listings are paged by Argo Server, not by the client. The SDK's `list_runs`
+and the UI's runs pages ask the merged live/archived list for one page by label
+selector (experiment, pipeline version, storage state) and offset, so a
+namespace with tens of thousands of archived runs costs a page per request;
+stock's default oldest-first order is read from the tail after one count. Argo
+orders live workflows before archived rows, each newest first. A display-name
+search, a run-state filter, a sort by another column, and the archived view
+while an experiment is archived still read the whole inventory, as does a
+client talking to Kubernetes directly. `test/scale/` seeds an archive and
+measures both clients.
+
 A `PipelineVersion`'s `spec` is the compiled Argo WorkflowSpec itself. Runs and
 CronWorkflows are submitted with that spec inline, so no WorkflowTemplate object
 exists anywhere and nothing durable lives in etcd: live Workflows, CronWorkflows

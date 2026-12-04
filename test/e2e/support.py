@@ -103,6 +103,17 @@ def nodes(raw):
     return list((raw.get('status') or {}).get('nodes', {}).values())
 
 
+def task_nodes(raw):
+    """Nodes that are the pipeline's own: a namespace with a run plugin
+    configured adds a start hook node and Argo's onExit node to every run."""
+    return [
+        n
+        for n in nodes(raw)
+        if '.hooks.' not in n.get('name', '')
+        and not n.get('name', '').endswith('.onExit')
+    ]
+
+
 def node(raw, display_name):
     return next(n for n in nodes(raw) if n.get('displayName') == display_name)
 
@@ -150,8 +161,10 @@ def phases(raw):
 
 def pods(client, raw):
     """Task pods of a workflow while they exist, through the Kubernetes API.
-    Plugin hook pods are not tasks (a namespace with a run plugin configured
-    adds two per run), so they are left out."""
+
+    Plugin hook pods are not tasks (a namespace with a run plugin
+    configured adds two per run), so they are left out.
+    """
     metadata = raw['metadata']
     return [
         pod

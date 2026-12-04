@@ -70,6 +70,133 @@ export function runState(run: ArgoWorkflow): V2RuntimeState {
   );
 }
 
+// What a run row needs; Argo Server projects the rest away.
+const RUN_SUMMARY_FIELDS = [
+  'metadata',
+  'items.metadata',
+  'items.spec.shutdown',
+  'items.status.phase',
+  'items.status.startedAt',
+  'items.status.finishedAt',
+  'items.status.message',
+].join(',');
+const archivedExperimentIds = (experiments: NativeResource[]) =>
+  new Set(
+    experiments
+      .filter(isExperimentArchived)
+      .flatMap((experiment) => [experiment.metadata.uid, experiment.metadata.name]),
+  );
+/** A summary as the UI needs it: whether the engine still holds it, and its storage state. */
+function summarize(
+  summary: ArgoWorkflow,
+  live: boolean,
+  archivedExperiments: Set<string | undefined>,
+): UiRun {
+  const metadata = summary.metadata;
+  return {
+    ...summary,
+    spec: summary.spec || {},
+    live,
+    archived: !live,
+    storageState: archivedExperiments.has(metadata.labels?.[EXPERIMENT] || '')
+      ? 'ARCHIVED'
+      : metadata.labels?.[STORAGE_STATE] || metadata.annotations?.[STORAGE_STATE] || 'AVAILABLE',
+  };
+}
+/** The engine's live pipeline workflows, metadata only: cheap, and authoritative on liveness. */
+function liveWorkflowMetadata(namespace: string, signal?: AbortSignal) {
+  return collection<Pick<ArgoWorkflow, 'metadata'>>(
+    `/kubernetes/apis/argoproj.io/v1alpha1/namespaces/${enc(namespace)}/workflows`,
+    new URLSearchParams({ labelSelector: PIPELINE, limit: '100' }),
+    'continue',
+    signal,
+    'application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1,application/json;q=0.9',
+  );
+}
+export interface RunPageRequest {
+  pageSize: number;
+  /** Argo's offset token from the previous page; empty for the first. */
+  pageToken?: string;
+  archived: boolean;
+  experiment?: NativeResource;
+}
+export interface RunPage {
+  runs: UiRun[];
+  next: string;
+  total: number;
+}
+/**
+ * One page of runs from Argo Server's merged live/archived list, which pages
+ * by offset and selects by label: a tenant with tens of thousands of archived
+ * runs costs a page, not the inventory. Argo orders live workflows before
+ * archived rows, each newest first. Runs of an archived experiment carry no
+ * label of their own, so the archived view with such experiments is the one
+ * case that still walks the inventory.
+ */
+export async function listUiRunPage(
+  namespace: string,
+  request: RunPageRequest,
+  signal?: AbortSignal,
+): Promise<RunPage> {
+  // Liveness comes from the engine's own metadata index, not from whether
+  // Argo Server's informer has caught up with a relabelled workflow: the
+  // storage-state actions must name a workflow that still exists.
+  const [experiments, liveMetadata] = await Promise.all([
+    listResources(namespace, 'experiments', signal),
+    liveWorkflowMetadata(namespace, signal),
+  ]);
+  const archivedExperiments = archivedExperimentIds(experiments);
+  const liveIndex = new Map(liveMetadata.map((run) => [run.metadata.uid, run.metadata]));
+  const offset = Number(request.pageToken || 0);
+  if (request.archived && archivedExperiments.size) {
+    const all = (await listUiRuns(namespace, signal))
+      .filter(isRunArchived)
+      .sort((a, b) =>
+        (b.metadata.creationTimestamp || '').localeCompare(a.metadata.creationTimestamp || ''),
+      );
+    const runs = all.slice(offset, offset + request.pageSize);
+    return {
+      runs,
+      next: offset + request.pageSize < all.length ? String(offset + request.pageSize) : '',
+      total: all.length,
+    };
+  }
+  const selectors = [PIPELINE];
+  if (request.experiment)
+    selectors.push(
+      `${EXPERIMENT} in (${[request.experiment.metadata.uid, request.experiment.metadata.name].filter(Boolean).join(',')})`,
+    );
+  if (request.archived) selectors.push(`${STORAGE_STATE}=ARCHIVED`);
+  else {
+    selectors.push(`${STORAGE_STATE}!=ARCHIVED`);
+    if (archivedExperiments.size)
+      selectors.push(`${EXPERIMENT} notin (${[...archivedExperiments].filter(Boolean).join(',')})`);
+  }
+  const query = new URLSearchParams({
+    'listOptions.labelSelector': selectors.join(','),
+    'listOptions.limit': String(request.pageSize),
+    'listOptions.continue': String(offset),
+    'listOptions.fieldSelector': 'ext.showRemainingItemCount=true',
+    fields: RUN_SUMMARY_FIELDS,
+  });
+  const result = await (
+    await argoRequest(`/argo/api/v1/workflows/${enc(namespace)}?${query}`, signal)
+  ).json();
+  // A completed workflow still in etcd is listed live and from the archive;
+  // keep the live copy.
+  const runs = new Map<string, ArgoWorkflow>();
+  for (const run of result.items || [])
+    if (!runs.get(run.metadata.uid)?.metadata.resourceVersion || run.metadata.resourceVersion)
+      runs.set(run.metadata.uid, run);
+  return {
+    runs: [...runs.values()].map((run) => {
+      const metadata = liveIndex.get(run.metadata.uid) || run.metadata;
+      return summarize({ ...run, metadata }, liveIndex.has(metadata.uid), archivedExperiments);
+    }),
+    next: result.metadata?.continue || '',
+    total: offset + (result.items || []).length + (result.metadata?.remainingItemCount || 0),
+  };
+}
 export async function listUiRuns(namespace: string, signal?: AbortSignal): Promise<UiRun[]> {
   const [liveMetadata, summaries, experiments] = await Promise.all([
     collection<Pick<ArgoWorkflow, 'metadata'>>(
@@ -86,15 +213,7 @@ export async function listUiRuns(namespace: string, signal?: AbortSignal): Promi
         'listOptions.limit': '100',
         // Argo's combined live/SQL list needs the total count to paginate both.
         'listOptions.fieldSelector': 'ext.showRemainingItemCount=true',
-        fields: [
-          'metadata',
-          'items.metadata',
-          'items.spec.shutdown',
-          'items.status.phase',
-          'items.status.startedAt',
-          'items.status.finishedAt',
-          'items.status.message',
-        ].join(','),
+        fields: RUN_SUMMARY_FIELDS,
       }),
       'listOptions.continue',
       signal,
@@ -134,19 +253,38 @@ export async function listUiRuns(namespace: string, signal?: AbortSignal): Promi
     };
   });
 }
+/**
+ * One run by uid without walking the inventory: the engine's live identities
+ * are a cheap metadata-only list and name the workflow; anything else is read
+ * from the archive by uid.
+ */
 export async function getUiRun(
   namespace: string,
   uid: string,
   signal?: AbortSignal,
 ): Promise<UiRun> {
-  const runs = await listUiRuns(namespace, signal);
-  const run = runs.find((run) => run.metadata.uid === uid);
-  if (!run) throw new Error('Run not found in this namespace. It may have been deleted.');
-  return {
-    ...(await getArgoWorkflow(run, signal)),
-    live: run.live,
-    storageState: run.storageState,
-  };
+  const [liveMetadata, experiments] = await Promise.all([
+    liveWorkflowMetadata(namespace, signal),
+    listResources(namespace, 'experiments', signal),
+  ]);
+  const live = liveMetadata.find((run) => run.metadata.uid === uid);
+  let workflow: ArgoWorkflow;
+  try {
+    workflow = await getArgoWorkflow(
+      live
+        ? { metadata: live.metadata, spec: {} }
+        : { metadata: { uid, name: '', namespace }, spec: {}, archived: true },
+      signal,
+    );
+  } catch (error) {
+    if (!live && error instanceof ArgoRequestError && error.status === 404)
+      throw new Error('Run not found in this namespace. It may have been deleted.', {
+        cause: error,
+      });
+    throw error;
+  }
+  const summary = summarize(workflow, !!live, archivedExperimentIds(experiments));
+  return { ...workflow, live: summary.live, storageState: summary.storageState };
 }
 /**
  * The storage-state label is written where the run lives: the native API

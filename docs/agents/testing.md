@@ -70,6 +70,15 @@ uv run python -m pytest test/e2e -p no:randomly -k samples                # the 
 manifest in `test/data/golden`. A compiler change that alters output fails there;
 regenerate with `KFP_UPDATE_GOLDENS=1` and review the diff as part of the change.
 
+`test/scale/` measures listing cost at a tenant's size (U43):
+`seed_archived_runs.py --count N | kubectl -n <ns> exec -i deploy/postgres -- psql -U postgres -q`
+seeds Argo's archive with small synthetic finished runs labelled
+`pipelines.kubeflow.org/scale-seed=true` (`--cleanup` emits the DELETE),
+`measure_sdk_listing.py` times `list_runs` and counts its requests, and
+`ui_run_list_requests.mjs <seconds> <hash>` counts the list requests a UI page
+makes while open. Seed a throwaway namespace or clean up afterwards: the rows are
+runs as far as every client is concerned.
+
 Every pull request runs everything but `prerequisite` cases through
 `test/native-deployment.sh` on a disposable Kind cluster, once per Kubernetes
 version in stock's matrix (`KFP_TEST_K8S_VERSION` picks the `kindest/node` tag), in parallel with

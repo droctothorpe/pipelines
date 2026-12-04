@@ -16,8 +16,10 @@ import PopOutIcon from '@mui/icons-material/OpenInNew';
 import { classes, stylesheet } from 'typestyle';
 import { color, commonCss, padding } from 'src/Css';
 import NativePage from 'src/components/NativePage';
-import NativeTable from 'src/components/NativeTable';
+import { useQueryClient } from '@tanstack/react-query';
+import NativeTable, { PagedTable, tablePage } from 'src/components/NativeTable';
 import Toolbar from 'src/components/Toolbar';
+import type { ListRequest } from 'src/lib/NativeViewTypes';
 import MD2Tabs from 'src/atoms/MD2Tabs';
 import { useInventory } from 'src/lib/NativeQueries';
 import { useNativeUi } from 'src/lib/NativeUiContext';
@@ -30,6 +32,8 @@ import {
   resourceMatches,
   isRunArchived,
   isExperimentArchived,
+  listUiRunPage,
+  listUiRuns,
   setExperimentStorage,
 } from 'src/lib/NativeUi';
 import { action, createAction, runColumns, runRows } from './NativePages';
@@ -78,7 +82,9 @@ export default function NativeExperimentDetails() {
   const { experimentId = '' } = useParams();
   const { namespace, fail, confirm } = useNativeUi();
   const navigate = useNavigate();
-  const inventory = useInventory();
+  const client = useQueryClient();
+  // Runs are paged on the server by experiment label; see runPage.
+  const inventory = useInventory({ runs: false });
   const [tabSelection, setTabSelection] = useState<{ experimentId: string; index: number }>();
   const [selected, setSelected] = useState<string[]>([]);
   const [manager, setManager] = useState(false),
@@ -90,7 +96,7 @@ export default function NativeExperimentDetails() {
   const refresh = () =>
     Promise.all([
       inventory.experiments.refetch(),
-      inventory.runs.refetch(),
+      client.invalidateQueries({ queryKey: ['native', namespace, 'runs-page'] }),
       inventory.schedules.refetch(),
     ]);
   const schedules = (inventory.schedules.data || []).filter((schedule) =>
@@ -106,15 +112,37 @@ export default function NativeExperimentDetails() {
     }
   };
   const text = experiment ? description(experiment) : '';
-  const rows = runRows(
-    (inventory.runs.data || []).filter(
-      (run) =>
-        resourceMatches(experiment, run.metadata.labels?.[EXPERIMENT]) &&
-        isRunArchived(run) === (tab !== 0),
-    ),
-    inventory.versions.data || [],
-    inventory.experiments.data || [],
-  ).map((row) => ({ ...row, otherFields: row.otherFields.filter((_, index) => index !== 3) }));
+  const withoutExperimentColumn = (rows: ReturnType<typeof runRows>) =>
+    rows.map((row) => ({ ...row, otherFields: row.otherFields.filter((_, index) => index !== 3) }));
+  // One page of this experiment's runs from Argo Server; a text filter or
+  // another sort is answered from the inventory.
+  const runPage = async (request: ListRequest) => {
+    const archivedTab = tab !== 0;
+    const filtered = request.filter
+      ? JSON.parse(decodeURIComponent(request.filter)).predicates?.[0]?.string_value
+      : '';
+    const versions = inventory.versions.data || [],
+      experiments = inventory.experiments.data || [];
+    const [sortKey] = (request.sortBy || 'created_at').split(' ');
+    if (filtered || request.orderAscending || sortKey !== 'created_at') {
+      const all = (await listUiRuns(namespace)).filter(
+        (run) =>
+          resourceMatches(experiment, run.metadata.labels?.[EXPERIMENT]) &&
+          isRunArchived(run) === archivedTab,
+      );
+      return tablePage(withoutExperimentColumn(runRows(all, versions, experiments)), request);
+    }
+    const page = await listUiRunPage(namespace, {
+      pageSize: request.pageSize || 10,
+      pageToken: request.pageToken,
+      archived: archivedTab,
+      experiment,
+    });
+    return {
+      rows: withoutExperimentColumn(runRows(page.runs, versions, experiments)),
+      next: page.next,
+    };
+  };
   return (
     <NativePage
       title={experiment ? displayName(experiment) : experimentId}
@@ -146,7 +174,7 @@ export default function NativeExperimentDetails() {
                   // Failed multi-resource operations may still have changed children.
                   await Promise.allSettled([
                     inventory.experiments.refetch(),
-                    inventory.runs.refetch(),
+                    client.invalidateQueries({ queryKey: ['native', namespace, 'runs-page'] }),
                     inventory.schedules.refetch(),
                   ]);
                 }
@@ -256,8 +284,10 @@ export default function NativeExperimentDetails() {
                   setSelected([]);
                 }}
               />
-              <NativeTable
-                rows={rows}
+              <PagedTable
+                key={`${experimentId}-${tab}`}
+                page={runPage}
+                pageKey={['native', namespace, 'runs-page', experimentId, tab !== 0]}
                 columns={runColumns.filter((column) => column.label !== 'Experiment')}
                 selected={selected}
                 select={setSelected}

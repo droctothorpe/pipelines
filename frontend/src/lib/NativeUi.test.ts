@@ -5,6 +5,7 @@ import {
   archiveRun,
   deleteNativeResource,
   getUiRun,
+  listUiRunPage,
   listUiRuns,
   retryRun,
   restoreRun,
@@ -231,8 +232,8 @@ describe('native resource adapter for the stock UI', () => {
         response(
           path.includes('/same-name')
             ? { ...run, metadata: { ...run.metadata, uid: 'replacement-uid' } }
-            : path.includes('/api/v1/workflows/')
-              ? { items: [run] }
+            : path.includes('/workflows')
+              ? { items: [{ metadata: run.metadata }] }
               : { items: [] },
         ),
       ),
@@ -632,5 +633,178 @@ describe('native resource adapter for the stock UI', () => {
         }),
       ),
     ).rejects.toThrow('pod vanished');
+  });
+});
+
+describe('server-paged run listing (U43)', () => {
+  const page = (items: unknown[], remaining: number, next = '') => ({
+    metadata: { remainingItemCount: remaining, ...(next ? { continue: next } : {}) },
+    items,
+  });
+  const archivedRow = (uid: string, labels: Record<string, string> = {}) => ({
+    metadata: {
+      name: uid,
+      namespace: 'team',
+      uid,
+      labels,
+      creationTimestamp: '2026-01-01T00:00:00Z',
+    },
+    status: { phase: 'Succeeded' },
+  });
+  it('asks Argo Server for one page by label selector and offset, keeping live copies', async () => {
+    const calls: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (path: string) => {
+        calls.push(path);
+        if (path.includes('/experiments')) return response({ items: [] });
+        if (path.startsWith('/kubernetes/apis/argoproj.io'))
+          return response({ items: [{ metadata: { ...run.metadata, uid: 'both' } }] });
+        return response(
+          page(
+            [
+              { ...run, metadata: { ...run.metadata, uid: 'both' } },
+              archivedRow('both'),
+              archivedRow('old-1'),
+            ],
+            97,
+            '3',
+          ),
+        );
+      }),
+    );
+    const result = await listUiRunPage('team', { pageSize: 3, pageToken: '0', archived: false });
+    expect(result.runs.map((run) => [run.metadata.uid, run.live, run.storageState])).toEqual([
+      ['both', true, 'AVAILABLE'],
+      ['old-1', false, 'AVAILABLE'],
+    ]);
+    expect(result.next).toBe('3');
+    expect(result.total).toBe(100);
+    const list = calls.find((path) => path.includes('/argo/api/v1/workflows/team'))!;
+    const query = new URLSearchParams(list.split('?')[1]);
+    expect(query.get('listOptions.labelSelector')).toBe(
+      'pipelines.kubeflow.org/pipeline,pipelines.kubeflow.org/storage-state!=ARCHIVED',
+    );
+    expect(query.get('listOptions.limit')).toBe('3');
+    expect(query.get('listOptions.continue')).toBe('0');
+    expect(query.get('listOptions.fieldSelector')).toBe('ext.showRemainingItemCount=true');
+    expect(query.get('fields')).toContain('items.status.phase');
+    expect(calls.filter((path) => path.includes('/argo/api/v1/workflows/team'))).toHaveLength(1);
+  });
+  it('takes liveness from the Kubernetes index when Argo lists only the SQL copy of a relabelled run', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (path: string) => {
+        if (path.includes('/experiments')) return response({ items: [] });
+        if (path.startsWith('/kubernetes/apis/argoproj.io'))
+          return response({
+            items: [
+              {
+                metadata: {
+                  ...run.metadata,
+                  labels: { 'pipelines.kubeflow.org/storage-state': 'ARCHIVED' },
+                },
+              },
+            ],
+          });
+        return response(
+          page(
+            [
+              {
+                ...run,
+                metadata: {
+                  ...run.metadata,
+                  resourceVersion: undefined,
+                  labels: { 'pipelines.kubeflow.org/storage-state': 'ARCHIVED' },
+                },
+              },
+            ],
+            0,
+          ),
+        );
+      }),
+    );
+    const result = await listUiRunPage('team', { pageSize: 10, archived: true });
+    expect(result.runs.map((run) => [run.metadata.uid, run.live, run.storageState])).toEqual([
+      ['live-uid', true, 'ARCHIVED'],
+    ]);
+    // The live metadata, including its resource version, is what the actions get.
+    expect(result.runs[0].metadata.resourceVersion).toBe('12');
+  });
+  it('selects an experiment by uid and name and excludes archived experiments from the active view', async () => {
+    const calls: string[] = [];
+    const archivedExperiment = {
+      metadata: { name: 'old', uid: 'old-uid', namespace: 'team' },
+      spec: { storageState: 'ARCHIVED' },
+    };
+    const experiment = { metadata: { name: 'exp', uid: 'exp-uid', namespace: 'team' }, spec: {} };
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (path: string) => {
+        calls.push(path);
+        if (path.includes('/experiments'))
+          return response({ items: [archivedExperiment, experiment] });
+        return response(
+          page([archivedRow('r1', { 'pipelines.kubeflow.org/experiment': 'exp-uid' })], 0),
+        );
+      }),
+    );
+    const result = await listUiRunPage('team', {
+      pageSize: 10,
+      archived: false,
+      experiment: experiment as any,
+    });
+    expect(result.runs).toHaveLength(1);
+    expect(result.next).toBe('');
+    expect(result.total).toBe(1);
+    const query = new URLSearchParams(
+      calls.find((path) => path.includes('/argo/api/v1/workflows/team'))!.split('?')[1],
+    );
+    expect(query.get('listOptions.labelSelector')).toBe(
+      [
+        'pipelines.kubeflow.org/pipeline',
+        'pipelines.kubeflow.org/experiment in (exp-uid,exp)',
+        'pipelines.kubeflow.org/storage-state!=ARCHIVED',
+        'pipelines.kubeflow.org/experiment notin (old-uid,old)',
+      ].join(','),
+    );
+    // The archived view with an archived experiment is a union: the inventory.
+    calls.length = 0;
+    const archived = await listUiRunPage('team', { pageSize: 10, archived: true });
+    expect(archived.runs).toEqual([]);
+    expect(calls.some((path) => path.includes('/kubernetes/apis/argoproj.io'))).toBe(true);
+  });
+  it('opens a run without walking the inventory: live by name, otherwise the archive by uid', async () => {
+    const calls: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (path: string) => {
+        calls.push(path);
+        if (path.includes('/experiments')) return response({ items: [] });
+        if (path.includes('/kubernetes/apis/argoproj.io'))
+          return response({ items: [{ metadata: run.metadata }] });
+        if (path.includes('/archived-workflows/gone')) return response({}, 404);
+        if (path.includes('/archived-workflows/old-uid'))
+          return response({
+            ...run,
+            metadata: {
+              ...run.metadata,
+              uid: 'old-uid',
+              resourceVersion: undefined,
+              labels: { 'pipelines.kubeflow.org/storage-state': 'ARCHIVED' },
+            },
+            status: { phase: 'Succeeded', nodes: {} },
+          });
+        return response({ ...run, status: { phase: 'Running', nodes: {} } });
+      }),
+    );
+    const live = await getUiRun('team', 'live-uid');
+    expect(live.live).toBe(true);
+    expect(calls.some((path) => path.includes('/argo/api/v1/workflows/team/same-name'))).toBe(true);
+    expect(calls.some((path) => path.includes('/argo/api/v1/workflows/team?'))).toBe(false);
+    const old = await getUiRun('team', 'old-uid');
+    expect(old.live).toBe(false);
+    expect(old.storageState).toBe('ARCHIVED');
+    await expect(getUiRun('team', 'gone')).rejects.toThrow('Run not found in this namespace');
   });
 });

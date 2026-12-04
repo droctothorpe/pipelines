@@ -226,7 +226,7 @@ def test_retry_attempts_carry_pod_resources(client, record):
     submitted, done = support.run_pipeline(client, retry_failure)
     raw = support.workflow(client, done)
     assert done.state == 'FAILED', support.phases(raw)
-    attempts = [n for n in support.nodes(raw) if n['type'] == 'Pod']
+    attempts = [n for n in support.task_nodes(raw) if n['type'] == 'Pod']
     assert len(attempts) == 2 and all(
         n['phase'] == 'Failed' for n in attempts
     ), attempts

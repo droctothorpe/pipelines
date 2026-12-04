@@ -11,7 +11,7 @@ import * as yaml from 'js-yaml';
 import { commonCss, padding } from 'src/Css';
 import MD2Tabs from 'src/atoms/MD2Tabs';
 import NativePage from 'src/components/NativePage';
-import NativeTable, { type NativeRow } from 'src/components/NativeTable';
+import NativeTable, { PagedTable, tablePage, type NativeRow } from 'src/components/NativeTable';
 import { type Column, ExpandState } from 'src/components/CustomTable';
 import { type ToolbarActionConfig, type ToolbarActionMap } from 'src/components/Toolbar';
 import DetailsTable from 'src/components/DetailsTable';
@@ -27,6 +27,7 @@ import { argoStaticView, type ArgoManifest } from 'src/lib/ArgoGraph';
 import { useNativeUi } from 'src/lib/NativeUiContext';
 import { useInventory, useArtifactInventory } from 'src/lib/NativeQueries';
 import type { NativeResource } from 'src/lib/ArgoResources';
+import type { ListRequest } from 'src/lib/NativeViewTypes';
 import { scheduleTrigger } from 'src/lib/NativeScheduling';
 import {
   archiveRun,
@@ -44,6 +45,8 @@ import {
   experimentHref,
   runHref,
   runState,
+  listUiRunPage,
+  listUiRuns,
   EXPERIMENT,
   enc,
   type UiRun,
@@ -199,8 +202,12 @@ export function NativeListPage({
   const { namespace, fail, confirm } = useNativeUi();
   const navigate = useNavigate();
   const client = useQueryClient();
-  const inventory = useInventory();
+  // The runs page pages on the server; the inventory it would walk is the one
+  // list that grows without bound.
+  const inventory = useInventory({ runs: kind !== 'runs' });
   const artifacts = useArtifactInventory(kind === 'artifacts');
+  // Runs the paged table has shown, for the actions on selected rows.
+  const [seenRuns, setSeenRuns] = useState(new Map<string, UiRun>());
   const [selected, setSelected] = useState<string[]>([]);
   const [selectedVersions, setSelectedVersions] = useState<string[]>([]);
   const [expanded, setExpanded] = useState<string[]>([]);
@@ -246,7 +253,37 @@ export function NativeListPage({
   let columns: Column[],
     rows: NativeRow[],
     actions: ToolbarActionMap = {};
-  const selectedRuns = runs.filter((run) => selected.includes(run.metadata.uid));
+  const selectedRuns = selected
+    .map((uid) => seenRuns.get(uid) || runs.find((run) => run.metadata.uid === uid))
+    .filter((run): run is UiRun => !!run);
+  const remember = (shown: UiRun[]) => {
+    setSeenRuns((seen) => {
+      const next = new Map(seen);
+      for (const run of shown) next.set(run.metadata.uid, run);
+      return next;
+    });
+    return shown;
+  };
+  // One page of runs from Argo Server; a text filter or another sort is
+  // answered from the inventory, as before.
+  const runPage = async (request: ListRequest) => {
+    const filtered = request.filter
+      ? JSON.parse(decodeURIComponent(request.filter)).predicates?.[0]?.string_value
+      : '';
+    const [sortKey] = (request.sortBy || 'created_at').split(' ');
+    if (filtered || request.orderAscending || sortKey !== 'created_at') {
+      const all = remember(
+        (await listUiRuns(namespace)).filter((run) => isRunArchived(run) === archived),
+      );
+      return tablePage(runRows(all, versions, experiments), request);
+    }
+    const page = await listUiRunPage(namespace, {
+      pageSize: request.pageSize || 10,
+      pageToken: request.pageToken,
+      archived,
+    });
+    return { rows: runRows(remember(page.runs), versions, experiments), next: page.next };
+  };
   const none = !selected.length;
   const confirmRuns = (deleting: boolean) =>
     confirm({
@@ -588,6 +625,17 @@ export function NativeListPage({
         <div className={classes(commonCss.page, padding(20, 'lr'))}>
           {inventory.pending || (kind === 'artifacts' && artifacts.isPending) ? (
             <CircularProgress aria-label='Loading' size={24} />
+          ) : kind === 'runs' ? (
+            <PagedTable
+              key={`runs-${archived}`}
+              page={runPage}
+              pageKey={['native', namespace, 'runs-page', archived]}
+              columns={columns}
+              selected={selected}
+              select={setSelected}
+              emptyMessage='No available runs found.'
+              filterLabel='Filter runs'
+            />
           ) : (
             <NativeTable
               key={`${kind}-${archived}-${shared}`}
@@ -602,11 +650,9 @@ export function NativeListPage({
                     ? archived
                       ? 'No archived experiments found.'
                       : 'No experiments found. Click "Create experiment" to start.'
-                    : kind === 'runs'
-                      ? 'No available runs found.'
-                      : kind === 'schedules'
-                        ? 'No available recurring runs found.'
-                        : 'No artifacts found.'
+                    : kind === 'schedules'
+                      ? 'No available recurring runs found.'
+                      : 'No artifacts found.'
               }
               filterLabel={
                 kind === 'artifacts'

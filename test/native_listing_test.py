@@ -113,3 +113,134 @@ def test_page_size_defaults_and_cap_match_stock():
     assert (len(page), total, bool(token)) == (20, 250, True)
     page, _, _ = _listing.page(many, scope='runs', page_size=1000)
     assert len(page) == 200
+
+
+# -- what Argo Server can page itself (U43)
+
+
+def _filter(*predicates):
+    import json
+
+    return json.dumps({'predicates': list(predicates)})
+
+
+def test_argo_run_query_maps_labels_and_creation_order():
+    query = _listing.argo_run_query
+    assert query('', '') == {'selectors': [], 'ascending': True}
+    assert query(None, 'created_at desc') == {
+        'selectors': [],
+        'ascending': False,
+    }
+    assert query('', 'created_at asc')['ascending'] is True
+    assert query(
+        _filter(
+            {
+                'key': 'pipeline_version_id',
+                'operation': 'EQUALS',
+                'string_value': 'v1',
+            }
+        ),
+        'created_at desc',
+    ) == {
+        'selectors': ['pipelines.kubeflow.org/version-id=v1'],
+        'ascending': False,
+    }
+    assert query(
+        _filter({'key': 'experiment_id', 'operation': 1, 'stringValue': 'e1'}),
+        '',
+        identities=lambda value: [value, f'name-of-{value}'],
+    )['selectors'] == ['pipelines.kubeflow.org/experiment in (e1,name-of-e1)']
+    assert query('', '', experiment='e1')['selectors'] == [
+        'pipelines.kubeflow.org/experiment=e1'
+    ]
+    assert query(
+        _filter(
+            {
+                'key': 'storage_state',
+                'operation': 'EQUALS',
+                'string_value': 'AVAILABLE',
+            }
+        ),
+        '',
+        archived_experiments={'old', 'older'},
+    )['selectors'] == [
+        'pipelines.kubeflow.org/storage-state!=ARCHIVED',
+        'pipelines.kubeflow.org/experiment notin (old,older)',
+    ]
+
+
+def test_argo_run_query_declines_what_needs_the_inventory():
+    query = _listing.argo_run_query
+    assert (
+        query(
+            _filter(
+                {
+                    'key': 'name',
+                    'operation': 'IS_SUBSTRING',
+                    'string_value': 'x',
+                }
+            ),
+            '',
+        )
+        is None
+    )
+    assert (
+        query(
+            _filter(
+                {
+                    'key': 'state',
+                    'operation': 'EQUALS',
+                    'string_value': 'FAILED',
+                }
+            ),
+            '',
+        )
+        is None
+    )
+    assert (
+        query(
+            _filter(
+                {
+                    'key': 'experiment_id',
+                    'operation': 'NOT_EQUALS',
+                    'string_value': 'e',
+                }
+            ),
+            '',
+        )
+        is None
+    )
+    assert (
+        query(
+            _filter(
+                {
+                    'key': 'created_at',
+                    'operation': 'GREATER_THAN',
+                    'timestamp_value': '2026-01-01T00:00:00Z',
+                }
+            ),
+            '',
+        )
+        is None
+    )
+    assert query('', 'display_name desc') is None
+    assert query('', 'created_at desc, display_name') is None
+    assert (
+        query(
+            _filter(
+                {
+                    'key': 'storage_state',
+                    'operation': 'EQUALS',
+                    'string_value': 'ARCHIVED',
+                }
+            ),
+            '',
+            archived_experiments={'old'},
+        )
+        is None
+    )
+    # Malformed filters are refused before any request, as the walk refuses them.
+    with pytest.raises(models.ApiException, match='Invalid filter JSON'):
+        query('{', '')
+    with pytest.raises(models.ApiException, match='exactly one value'):
+        query(_filter({'key': 'experiment_id', 'operation': 'EQUALS'}), '')

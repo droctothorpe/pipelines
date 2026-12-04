@@ -12,8 +12,13 @@ import {
 import { listResources } from './ArgoResources';
 import { listUiRuns, listVersions } from './NativeUi';
 import { useNativeUi } from './NativeUiContext';
-export function useInventory() {
+/**
+ * The namespace's inventories. Pages that page runs on the server pass
+ * `runs: false`: the run inventory is the one list that grows without bound.
+ */
+export function useInventory(options: { runs?: boolean } = {}) {
   const { namespace } = useNativeUi();
+  const withRuns = options.runs !== false;
   const pipelines = useQuery({
     refetchOnMount: 'always',
     queryKey: ['native', namespace, 'pipelines'],
@@ -36,6 +41,7 @@ export function useInventory() {
     queryKey: ['native', namespace, 'runs'],
     queryFn: ({ signal }) => listUiRuns(namespace, signal),
     refetchInterval: 5000,
+    enabled: withRuns,
   });
   const schedules = useQuery({
     refetchOnMount: 'always',
@@ -54,7 +60,7 @@ export function useInventory() {
       pipelines.isPending ||
       versions.isPending ||
       experiments.isPending ||
-      runs.isPending ||
+      (withRuns && runs.isPending) ||
       schedules.isPending,
   };
 }

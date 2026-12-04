@@ -1,5 +1,6 @@
 // Copyright 2026 The Kubeflow Authors
 // SPDX-License-Identifier: Apache-2.0
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -29,6 +30,12 @@ vi.mock('src/atoms/MD2Tabs', () => ({
 vi.mock('src/lib/NativeUi', async (original) => ({
   ...(await original<typeof import('src/lib/NativeUi')>()),
   setExperimentStorage: vi.fn(),
+  // Runs are paged on the server; the test's inventory stands in for Argo.
+  listUiRuns: vi.fn(async () => mocks.inventory.runs.data),
+  listUiRunPage: vi.fn(async (_namespace: string, request: any) => {
+    const runs = (mocks.inventory.runs.data as any[]).slice(0, request.pageSize);
+    return { runs, next: '', total: runs.length };
+  }),
 }));
 vi.mock('src/lib/ArgoResources', async (original) => ({
   ...(await original<typeof import('src/lib/ArgoResources')>()),
@@ -54,13 +61,19 @@ function setup(storageState = 'AVAILABLE') {
     pipelines: query([]),
   };
   const confirm = vi.fn<(value: Confirmation) => void>();
+  const client = new QueryClient();
   const ui = () => (
     <NativeUiContext.Provider value={{ namespace: 'team', fail: vi.fn(), confirm }}>
-      <MemoryRouter initialEntries={['/experiments/details/exp-id']}>
-        <Routes>
-          <Route path='/experiments/details/:experimentId' element={<NativeExperimentDetails />} />
-        </Routes>
-      </MemoryRouter>
+      <QueryClientProvider client={client}>
+        <MemoryRouter initialEntries={['/experiments/details/exp-id']}>
+          <Routes>
+            <Route
+              path='/experiments/details/:experimentId'
+              element={<NativeExperimentDetails />}
+            />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>
     </NativeUiContext.Provider>
   );
   const view = render(ui());
@@ -88,7 +101,8 @@ it.each([false, true])(
       if (failure) await expect(confirmation.action()).rejects.toThrow('denied');
       else await confirmation.action();
     });
-    for (const name of ['experiments', 'runs', 'schedules'])
+    // Runs are a server-paged query, invalidated rather than refetched here.
+    for (const name of ['experiments', 'schedules'])
       expect(mocks.inventory[name].refetch).toHaveBeenCalledTimes(1);
     if (!failure)
       expect(screen.getByRole('tab', { name: 'Archived' })).toHaveAttribute(

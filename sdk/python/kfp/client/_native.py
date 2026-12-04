@@ -16,7 +16,14 @@ from urllib.parse import quote
 from uuid import uuid4
 
 from kfp import server_api as models
-from kfp.client._listing import page
+from kfp.client._listing import (
+    argo_run_query,
+    decode_offset,
+    encode_token,
+    normal_page_size,
+    page,
+    query_identity,
+)
 from kfp.client._pipeline_package import extract_pipeline, override_caching
 from kfp.client._scheduling import (
     SCHEDULE_CONFIG,
@@ -1098,8 +1105,42 @@ class NativeBackend:
         if experiment_id:
             experiment = self._find('experiments', experiment_id, namespace)
             namespace = experiment['metadata']['namespace']
-        merged = self._workflow_resources(namespace, tolerate_archive=True)
         archived = self._archived_experiments(namespace)
+        scope = ['runs', namespace, experiment_id]
+        # Argo Server pages the merged live/archived list itself when the
+        # request is label selectors and creation order; only a native
+        # endpoint reaches that list (a direct Kubernetes client sees live
+        # workflows and, through Argo Server, the archive separately).
+        query = (
+            argo_run_query(
+                filter,
+                sort_by,
+                experiment=experiment_id,
+                archived_experiments=archived,
+                identities=lambda value: self._experiment_identities(
+                    value, namespace
+                ),
+            )
+            if not self.transport.kubernetes_host
+            else None
+        )
+        if query is not None:
+            identity = query_identity(scope, sort_by, filter)
+            offset = decode_offset(page_token, identity)
+            try:
+                return self._runs_from_argo(
+                    namespace,
+                    query,
+                    archived,
+                    offset,
+                    normal_page_size(page_size),
+                    identity,
+                )
+            except models.ApiException:
+                # Whatever stopped Argo Server stops the inventory walk the
+                # same way, which reports it as it always did.
+                pass
+        merged = self._workflow_resources(namespace, tolerate_archive=True)
         values = [
             self._run(resource, archived)
             for uid, resource in merged.items()
@@ -1111,11 +1152,90 @@ class NativeBackend:
             models.V2ListRunsResponse,
             'runs',
             values,
-            ['runs', namespace, experiment_id],
+            scope,
             page_token=page_token,
             page_size=page_size,
             sort_by=sort_by,
             filter=filter,
+        )
+
+    def _experiment_identities(self, value, namespace):
+        """Every label value naming an experiment: runs carry its uid, older
+        ones its object name."""
+        try:
+            experiment = self._find('experiments', value, namespace)
+        except models.ApiException:
+            return [value]
+        return [experiment['metadata']['uid'], experiment['metadata']['name']]
+
+    def _runs_from_argo(
+        self,
+        namespace,
+        query,
+        archived_experiments,
+        offset,
+        page_size,
+        identity,
+    ):
+        """One page of runs from Argo Server's merged live/archived list.
+
+        Argo pages by offset and orders each page newest first, live
+        workflows before archived rows; stock's default order is oldest
+        first, so an ascending page is read from the tail after one
+        probe for the total. A completed workflow may be listed live and
+        from the archive until the engine removes it; the page keeps one
+        copy.
+        """
+        path = f'/argo/api/v1/workflows/{segment(namespace)}'
+        params = {
+            'listOptions.labelSelector': ','.join(
+                [PIPELINE, *query['selectors']]
+            ),
+            'listOptions.fieldSelector': 'ext.showRemainingItemCount=true',
+        }
+
+        def fetch(start, limit):
+            result = self.transport.request(
+                'GET',
+                path,
+                params={
+                    **params,
+                    'listOptions.limit': limit,
+                    'listOptions.continue': start,
+                },
+            )
+            items = result.get('items') or []
+            remaining = (result.get('metadata') or {}).get(
+                'remainingItemCount'
+            ) or 0
+            return items, start + len(items) + remaining
+
+        if query['ascending']:
+            _, total = fetch(0, 1)
+            limit = min(page_size, total - offset)
+            items = (
+                list(
+                    reversed(
+                        fetch(max(total - offset - page_size, 0), limit)[0]
+                    )
+                )
+                if limit > 0
+                else []
+            )
+        else:
+            items, total = fetch(offset, page_size)
+        seen, unique = set(), []
+        for item in items:
+            uid = item['metadata'].get('uid')
+            if uid not in seen:
+                seen.add(uid)
+                unique.append(item)
+        return models.V2ListRunsResponse(
+            runs=[self._run(item, archived_experiments) for item in unique],
+            total_size=total,
+            next_page_token=encode_token(identity, offset + page_size)
+            if offset + page_size < total
+            else '',
         )
 
     def run_service_terminate_run(self, run_id):

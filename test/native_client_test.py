@@ -5,6 +5,7 @@
 import base64
 import copy
 import json
+import re
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -216,6 +217,10 @@ def native_api(monkeypatch, tmp_path, native_store):
                 if 'PartialObjectMetadataList' in kwargs['headers']['Accept']
                 else list(workflows.values())
             }
+        elif path == '/argo/api/v1/workflows/team' and method == 'GET':
+            body = argo_merged_list(
+                workflows, archives, kwargs.get('params') or {}
+            )
         elif path == '/argo/api/v1/archived-workflows':
             body = {'items': list(archives.values())}
         elif path.startswith('/argo/api/v1/archived-workflows/'):
@@ -1972,3 +1977,339 @@ def test_root_artifacts_bind_from_run_arguments(native_api, native_store):
             run_name='foreign',
             namespace='team',
         )
+
+
+# -- Argo Server's merged live/archived list, as the SDK pages it (U43)
+
+
+def _label_selected(labels, selector):
+    """Kubernetes label-selector semantics for `=`, `!=`, `in` and `notin`."""
+    # Commas inside `in (a,b)` separate values, not requirements.
+    requirements = re.split(r',(?![^()]*\))', selector)
+    for requirement in [part.strip() for part in requirements if part.strip()]:
+        if ' notin ' in requirement:
+            key, values = requirement.split(' notin ')
+            if labels.get(key) in values.strip('()').split(','):
+                return False
+        elif ' in ' in requirement:
+            key, values = requirement.split(' in ')
+            if labels.get(key) not in values.strip('()').split(','):
+                return False
+        elif '!=' in requirement:
+            key, value = requirement.split('!=')
+            if labels.get(key) == value:
+                return False
+        elif '=' in requirement:
+            key, value = requirement.split('=', 1)
+            if labels.get(key) != value:
+                return False
+        elif requirement not in labels:
+            return False
+    return True
+
+
+def argo_merged_list(workflows, archives, params):
+    """What Argo Server returns for GET /api/v1/workflows/{ns}: live workflows
+    then archived rows, each newest first, selected by label, paged by an
+    offset `continue`, with the remaining count on request.
+
+    A completed workflow still in etcd appears twice, as on the real
+    server.
+    """
+    selector = params.get('listOptions.labelSelector', '')
+    newest_first = lambda items: sorted(
+        items,
+        key=lambda item: item['metadata'].get('creationTimestamp', ''),
+        reverse=True,
+    )
+    items = [
+        item
+        for item in newest_first(workflows.values())
+        + newest_first(archives.values())
+        if _label_selected(item['metadata'].get('labels', {}), selector)
+    ]
+    offset = int(params.get('listOptions.continue') or 0)
+    limit = int(params.get('listOptions.limit') or 0) or len(items)
+    page = items[offset : offset + limit]
+    metadata = {}
+    if 'ext.showRemainingItemCount=true' in params.get(
+        'listOptions.fieldSelector', ''
+    ):
+        metadata['remainingItemCount'] = max(len(items) - offset - len(page), 0)
+    if offset + len(page) < len(items):
+        metadata['continue'] = str(offset + len(page))
+    return {'metadata': metadata, 'items': page}
+
+
+def _archived_run(native_store, index, experiment=None, **labels):
+    created = f'2026-01-{1 + index // 1000:02d}T{(index // 60) % 24:02d}:{index % 60:02d}:00Z'
+    uid = f'seed-{index:05d}'
+    run_labels = {'pipelines.kubeflow.org/pipeline': 'seed', **labels}
+    if experiment:
+        run_labels['pipelines.kubeflow.org/experiment'] = experiment
+    native_store['archives'][uid] = {
+        'metadata': {
+            'name': uid,
+            'namespace': 'team',
+            'uid': uid,
+            'creationTimestamp': created,
+            'labels': run_labels,
+            'annotations': {
+                'pipelines.kubeflow.org/display-name': f'Seed {index}'
+            },
+        },
+        'spec': {'entrypoint': 'root'},
+        'status': {
+            'phase': 'Succeeded',
+            'startedAt': created,
+            'finishedAt': created,
+            'nodes': {},
+        },
+    }
+    return uid
+
+
+def _merged_list_requests(requests_seen):
+    return [
+        kwargs['params']
+        for method, path, kwargs in requests_seen
+        if method == 'GET' and path == '/argo/api/v1/workflows/team'
+    ]
+
+
+def _inventory_walks(requests_seen):
+    return [
+        path
+        for method, path, _ in requests_seen
+        if path
+        in (
+            '/argo/api/v1/archived-workflows',
+            '/kubernetes/apis/argoproj.io/v1alpha1/namespaces/team/workflows',
+        )
+    ]
+
+
+def test_list_runs_pages_on_argo_server_instead_of_walking_the_inventory(
+    native_api, native_store
+):
+    """At a tenant's size a page of runs costs a page, not the inventory:
+
+    label selectors and Argo's offset paging, in both creation orders.
+    """
+    client, _, requests_seen = native_api
+    experiment = client.create_experiment('Paged')
+    for index in range(250):
+        _archived_run(
+            native_store,
+            index,
+            experiment=experiment.experiment_id if index % 5 == 0 else None,
+        )
+    del requests_seen[:]
+    # Stock's default order is oldest first: the tail of Argo's newest-first list.
+    first = client.list_runs(page_size=10)
+    assert [run.display_name for run in first.runs] == [
+        f'Seed {i}' for i in range(10)
+    ]
+    assert first.total_size == 250
+    assert (
+        len(_merged_list_requests(requests_seen)) == 2
+    )  # one probe for the total, one page
+    assert _inventory_walks(requests_seen) == []
+    second = client.list_runs(page_size=10, page_token=first.next_page_token)
+    assert [run.display_name for run in second.runs] == [
+        f'Seed {i}' for i in range(10, 20)
+    ]
+    # Newest first is Argo's own order: one request per page.
+    del requests_seen[:]
+    newest = client.list_runs(page_size=10, sort_by='created_at desc')
+    assert [run.display_name for run in newest.runs] == [
+        f'Seed {i}' for i in range(249, 239, -1)
+    ]
+    assert newest.total_size == 250
+    assert len(_merged_list_requests(requests_seen)) == 1
+    (params,) = _merged_list_requests(requests_seen)
+    assert (
+        params['listOptions.labelSelector'] == 'pipelines.kubeflow.org/pipeline'
+    )
+    assert (
+        params['listOptions.limit'] == 10
+        and params['listOptions.continue'] == 0
+    )
+    assert (
+        params['listOptions.fieldSelector'] == 'ext.showRemainingItemCount=true'
+    )
+    # The last page and the end of the tokens.
+    last = client.list_runs(
+        page_size=100,
+        sort_by='created_at desc',
+        page_token=client.list_runs(
+            page_size=100,
+            sort_by='created_at desc',
+            page_token=client.list_runs(
+                page_size=100, sort_by='created_at desc'
+            ).next_page_token,
+        ).next_page_token,
+    )
+    assert len(last.runs) == 50 and last.next_page_token == ''
+    # An experiment filter is a label selector naming the experiment by uid and name.
+    del requests_seen[:]
+    by_experiment = client.list_runs(
+        experiment_id=experiment.experiment_id,
+        page_size=10,
+        sort_by='created_at desc',
+    )
+    assert by_experiment.total_size == 50
+    assert all(
+        run.experiment_id == experiment.experiment_id
+        for run in by_experiment.runs
+    )
+    (params,) = _merged_list_requests(requests_seen)
+    assert params['listOptions.labelSelector'].startswith(
+        'pipelines.kubeflow.org/pipeline,pipelines.kubeflow.org/experiment in ('
+    )
+    assert experiment.experiment_id in params['listOptions.labelSelector']
+    # A page token from one query is refused by another, as before.
+    with pytest.raises(ApiException, match='page token'):
+        client.list_runs(
+            page_size=10,
+            page_token=first.next_page_token,
+            sort_by='created_at desc',
+        )
+
+
+def test_list_runs_walks_the_inventory_only_for_what_argo_cannot_select(
+    native_api, native_store
+):
+    client, _, requests_seen = native_api
+    for index in range(30):
+        _archived_run(native_store, index)
+    del requests_seen[:]
+    # A display-name substring is an annotation Argo cannot select on.
+    found = client.list_runs(
+        page_size=10,
+        filter=json.dumps(
+            {
+                'predicates': [
+                    {
+                        'key': 'name',
+                        'operation': 'IS_SUBSTRING',
+                        'string_value': 'Seed 1',
+                    }
+                ]
+            }
+        ),
+    )
+    assert found.total_size == 11  # Seed 1 and Seed 10..19
+    assert _merged_list_requests(requests_seen) == []
+    assert len(_inventory_walks(requests_seen)) == 2
+    # A sort Argo does not offer walks too.
+    del requests_seen[:]
+    client.list_runs(page_size=10, sort_by='display_name')
+    assert _merged_list_requests(requests_seen) == []
+    # Storage state is a label: AVAILABLE excludes the archived label and the
+    # runs of archived experiments; ARCHIVED selects the label when no
+    # experiment is archived.
+    del requests_seen[:]
+    available = client.list_runs(
+        page_size=10,
+        sort_by='created_at desc',
+        filter=json.dumps(
+            {
+                'predicates': [
+                    {
+                        'key': 'storage_state',
+                        'operation': 'EQUALS',
+                        'string_value': 'AVAILABLE',
+                    }
+                ]
+            }
+        ),
+    )
+    assert available.total_size == 30
+    (params,) = _merged_list_requests(requests_seen)
+    assert params['listOptions.labelSelector'] == (
+        'pipelines.kubeflow.org/pipeline,pipelines.kubeflow.org/storage-state!=ARCHIVED'
+    )
+    del requests_seen[:]
+    archived = client.list_runs(
+        page_size=10,
+        filter=json.dumps(
+            {
+                'predicates': [
+                    {
+                        'key': 'storage_state',
+                        'operation': 'EQUALS',
+                        'string_value': 'ARCHIVED',
+                    }
+                ]
+            }
+        ),
+    )
+    assert archived.total_size == 0
+    assert _merged_list_requests(requests_seen)[0][
+        'listOptions.labelSelector'
+    ] == (
+        'pipelines.kubeflow.org/pipeline,pipelines.kubeflow.org/storage-state=ARCHIVED'
+    )
+    # With an archived experiment the ARCHIVED set is a union: the inventory.
+    archived_experiment = client.create_experiment('Old')
+    client.archive_experiment(archived_experiment.experiment_id)
+    del requests_seen[:]
+    client.list_runs(
+        page_size=10,
+        filter=json.dumps(
+            {
+                'predicates': [
+                    {
+                        'key': 'storage_state',
+                        'operation': 'EQUALS',
+                        'string_value': 'ARCHIVED',
+                    }
+                ]
+            }
+        ),
+    )
+    assert _merged_list_requests(requests_seen) == []
+    del requests_seen[:]
+    client.list_runs(
+        page_size=10,
+        filter=json.dumps(
+            {
+                'predicates': [
+                    {
+                        'key': 'storage_state',
+                        'operation': 'EQUALS',
+                        'string_value': 'AVAILABLE',
+                    }
+                ]
+            }
+        ),
+    )
+    # Oldest first: a probe for the total, then the page.
+    params = _merged_list_requests(requests_seen)[-1]
+    assert (
+        'pipelines.kubeflow.org/experiment notin ('
+        in params['listOptions.labelSelector']
+    )
+    assert (
+        archived_experiment.experiment_id in params['listOptions.labelSelector']
+    )
+
+
+def test_list_runs_keeps_one_copy_of_a_run_argo_lists_live_and_archived(
+    native_api, native_store
+):
+    client, _, _ = native_api
+    for index in range(3):
+        uid = _archived_run(native_store, index)
+        if index == 1:
+            native_store['workflows'][uid] = copy.deepcopy(
+                native_store['archives'][uid]
+            )
+            native_store['workflows'][uid]['metadata']['resourceVersion'] = '7'
+    listed = client.list_runs(page_size=10, sort_by='created_at desc')
+    assert [run.run_id for run in listed.runs] == [
+        'seed-00001',
+        'seed-00002',
+        'seed-00000',
+    ]

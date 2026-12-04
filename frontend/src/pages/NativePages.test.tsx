@@ -22,13 +22,33 @@ vi.mock('src/lib/NativeQueries', () => ({
   useInventory: () => mocks.inventory,
   useArtifactInventory: () => ({ isPending: false, data: [] }),
 }));
-vi.mock('src/lib/NativeUi', async (original) => ({
-  ...(await original<typeof import('src/lib/NativeUi')>()),
-  archiveRun: vi.fn(async () => undefined),
-  restoreRun: vi.fn(async () => undefined),
-  deleteArchivedRun: vi.fn(async () => undefined),
-  deleteNativeResource: vi.fn(async () => undefined),
-}));
+vi.mock('src/lib/NativeUi', async (original) => {
+  const actual = await original<typeof import('src/lib/NativeUi')>();
+  return {
+    ...actual,
+    archiveRun: vi.fn(async () => undefined),
+    restoreRun: vi.fn(async () => undefined),
+    deleteArchivedRun: vi.fn(async () => undefined),
+    deleteNativeResource: vi.fn(async () => undefined),
+    // The paged run list, served from the test's inventory the way Argo
+    // Server would: newest first, by offset.
+    listUiRuns: vi.fn(async () => mocks.inventory.runs.data),
+    listUiRunPage: vi.fn(async (_namespace: string, request: any) => {
+      const all = (mocks.inventory.runs.data as any[])
+        .filter((run) => actual.isRunArchived(run) === request.archived)
+        .sort((a, b) =>
+          (b.metadata.creationTimestamp || '').localeCompare(a.metadata.creationTimestamp || ''),
+        );
+      const offset = Number(request.pageToken || 0);
+      const runs = all.slice(offset, offset + request.pageSize);
+      return {
+        runs,
+        next: offset + request.pageSize < all.length ? String(offset + request.pageSize) : '',
+        total: all.length,
+      };
+    }),
+  };
+});
 vi.mock('src/components/Editor', () => ({
   default: ({ value }: { value: string }) => <pre data-testid='editor'>{value}</pre>,
 }));
@@ -206,6 +226,15 @@ function setup(
 
 const location = () => screen.getByTestId('location').textContent;
 const button = (name: string) => screen.getByRole('button', { name });
+// The runs page pages on the server: rows (or the empty message) arrive after the first fetch.
+const settled = () =>
+  waitFor(() => {
+    if (
+      !document.querySelector('[data-row-id]') &&
+      !screen.queryByText(/No available runs found|Could not list runs/)
+    )
+      throw new Error('rows pending');
+  });
 const rowIds = () =>
   Array.from(document.querySelectorAll('[data-row-id]')).map((row) =>
     row.getAttribute('data-row-id'),
@@ -257,23 +286,26 @@ it('deletes pipeline versions selected inside an expanded row, as stock allowed 
   expect(confirm.mock.calls[0][0].title).toBe('Delete 0 pipeline(s) and 1 pipeline version(s)?');
 });
 
-describe('run list', () => {
+describe('run list', async () => {
   it('renders the empty experience for active and archived runs', async () => {
     setup('runs', {});
+    await settled();
     expect(await screen.findByText('No available runs found.')).toBeInTheDocument();
     cleanup();
     setup('runs', { runs: [run('done', 'Succeeded')] }, { archived: true });
+    await settled();
     expect(await screen.findByText('No available runs found.')).toBeInTheDocument();
     expect(screen.queryByRole('link', { name: 'done' })).not.toBeInTheDocument();
   });
 
-  it('links the run, its experiment, pipeline version and recurring run', () => {
+  it('links the run, its experiment, pipeline version and recurring run', async () => {
     setup('runs', {
       runs: [
         run('train', 'Succeeded', { experiment: 'exp-id', version: 'v1', schedule: 'nightly' }),
       ],
       versions: [version('v1', 'pipe-1')],
     });
+    await settled();
     expect(screen.getByRole('link', { name: 'train' })).toHaveAttribute(
       'href',
       '/runs/details/uid-train',
@@ -292,16 +324,18 @@ describe('run list', () => {
     );
   });
 
-  it('falls back to the version id and dashes when references are missing', () => {
+  it('falls back to the version id and dashes when references are missing', async () => {
     setup('runs', { runs: [run('orphan', 'Running', { version: 'gone' })] });
+    await settled();
     const row = document.querySelector('[data-row-id="uid-orphan"]')!;
     expect(row.textContent).toContain('gone');
     expect(within(row as HTMLElement).queryByRole('link', { name: 'gone' })).toBeNull();
     expect(row.textContent).toContain('-');
   });
 
-  it('shows pending runs with a status icon and a dash duration', () => {
+  it('shows pending runs with a status icon and a dash duration', async () => {
     setup('runs', { runs: [run('waiting', 'Pending')] });
+    await settled();
     const row = document.querySelector('[data-row-id="uid-waiting"]')!;
     expect(row.textContent).toContain('-');
     expect(row.querySelector('svg')).not.toBeNull();
@@ -312,6 +346,7 @@ describe('run list', () => {
       run(`run-${i}`, 'Succeeded', { created: `2026-11-2${i}T10:00:00Z` }),
     );
     setup('runs', { runs });
+    await settled();
     expect(button('Create run')).toBeEnabled();
     expect(button('Compare runs')).toBeDisabled();
     expect(button('Clone run')).toBeDisabled();
@@ -330,6 +365,7 @@ describe('run list', () => {
 
   it('disables archive while an unfinished run is selected', async () => {
     setup('runs', { runs: [run('done', 'Succeeded'), run('busy', 'Running')] });
+    await settled();
     await selectRow('uid-done');
     expect(button('Archive')).toBeEnabled();
     await selectRow('uid-busy');
@@ -338,17 +374,20 @@ describe('run list', () => {
 
   it('navigates to the clone, compare and create pages with the selected ids', async () => {
     setup('runs', { runs: [run('a', 'Succeeded'), run('b', 'Failed')] });
+    await settled();
     await selectRow('uid-a');
     await click('Clone run');
     expect(location()).toBe('/runs/new?cloneFromRun=uid-a');
     cleanup();
     setup('runs', { runs: [run('a', 'Succeeded'), run('b', 'Failed')] });
+    await settled();
     await selectRow('uid-a');
     await selectRow('uid-b');
     await click('Compare runs');
     expect(location()).toBe('/compare?runlist=uid-a,uid-b');
     cleanup();
     setup('runs', {});
+    await settled();
     await click('Create run');
     expect(location()).toBe('/runs/new');
   });
@@ -356,6 +395,7 @@ describe('run list', () => {
   it('archives the selected runs after confirmation and clears the selection', async () => {
     const runs = [run('a', 'Succeeded'), run('b', 'Failed')];
     const { confirm } = setup('runs', { runs });
+    await settled();
     await selectRow('uid-a');
     await selectRow('uid-b');
     await click('Archive');
@@ -379,6 +419,7 @@ describe('run list', () => {
       { runs: [archived, run('fresh', 'Succeeded')] },
       { archived: true },
     );
+    await settled();
     expect(screen.getByRole('link', { name: 'old' })).toBeInTheDocument();
     expect(screen.queryByRole('link', { name: 'fresh' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Archive' })).toBeNull();
@@ -398,10 +439,12 @@ describe('run list', () => {
 
   it('switches between the Active and Archived tabs by route', async () => {
     setup('runs', {});
+    await settled();
     await click('Archived');
     expect(location()).toBe('/archive/runs');
     cleanup();
     setup('runs', {}, { archived: true, route: '/archive/runs' });
+    await settled();
     await click('Active');
     expect(location()).toBe('/runs');
   });
@@ -414,6 +457,7 @@ describe('run list', () => {
         run('gamma', 'Succeeded', { created: '2026-11-23T10:00:00Z' }),
       ],
     });
+    await settled();
     expect(rowIds()).toEqual(['uid-gamma', 'uid-beta', 'uid-alpha']);
     await act(async () => {
       fireEvent.click(screen.getByText('Run name'));
@@ -430,6 +474,7 @@ describe('run list', () => {
       }),
     );
     setup('runs', { runs });
+    await settled();
     expect(rowIds()).toHaveLength(10);
     expect(screen.queryByRole('link', { name: 'run-00' })).toBeNull();
     await waitFor(() => expect(screen.getByRole('button', { name: 'Next page' })).toBeEnabled());
@@ -438,7 +483,7 @@ describe('run list', () => {
     expect(rowIds()).toHaveLength(2);
   });
 
-  it('shows the inventory error banner and the loading state', () => {
+  it('shows the inventory error banner and the loading state', async () => {
     setup('runs', {}, { error: new Error('Argo request failed (403)') });
     expect(screen.getByRole('alert')).toHaveTextContent('Argo request failed (403)');
     cleanup();

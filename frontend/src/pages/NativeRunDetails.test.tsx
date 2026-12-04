@@ -173,6 +173,9 @@ function setup(
       if (url.includes('/api/v1/workflows/argo/run-one'))
         return new Response(JSON.stringify(current));
       if (url.includes('/archived-workflows/uid-one')) return new Response(JSON.stringify(current));
+      // Any other run read from the archive by uid is unknown.
+      if (/\/archived-workflows\/[^/?]+/.test(url))
+        return new Response('not found', { status: 404 });
       if (url.includes('/archived-workflows')) return new Response(JSON.stringify({ items: [] }));
       if (url.includes('/pods?')) return new Response(JSON.stringify({ items: [] }));
       if (url.includes('/configmaps')) return new Response(JSON.stringify({ items: [] }));
@@ -199,8 +202,19 @@ function setup(
             })),
           }),
         );
-      if (url.startsWith('/argo/api/v1/workflows/argo?'))
-        return new Response(JSON.stringify({ items: [summary, ...otherRuns] }));
+      if (url.startsWith('/argo/api/v1/workflows/argo?')) {
+        // Argo selects by label; the experiment pages page by experiment.
+        const selector =
+          new URLSearchParams(url.split('?')[1]).get('listOptions.labelSelector') || '';
+        const wanted = selector
+          .match(/pipelines\.kubeflow\.org\/experiment in \(([^)]*)\)/)?.[1]
+          .split(',');
+        const items = [summary, ...otherRuns].filter(
+          (item: any) =>
+            !wanted || wanted.includes(item.metadata.labels?.['pipelines.kubeflow.org/experiment']),
+        );
+        return new Response(JSON.stringify({ items, metadata: { remainingItemCount: 0 } }));
+      }
       throw new Error(`Unexpected request: ${url}`);
     }),
   );

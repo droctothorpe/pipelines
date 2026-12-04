@@ -43,6 +43,17 @@ Root artifact inputs are bound by the submitter too (client `_root_artifacts.py`
 UI `NativeRootArtifacts.ts`): a run argument's URI becomes an Argo input artifact
 plus the `kfp-uri-`/`kfp-meta-` parameters consumers already read.
 
+Run listings page on Argo Server: `_listing.argo_run_query` turns stock's filter
+and sort into a label selector and a direction when Argo can serve them
+(experiment, pipeline version, storage state; `created_at` either way, the
+oldest-first default read from the tail after a count), `_native._runs_from_argo`
+and `NativeUi.listUiRunPage` fetch one page of the merged live/archived list by
+offset, and `components/NativeTable.tsx`'s `PagedTable` renders it. Anything
+else (display-name search, run state, other sorts, the archived view with an
+archived experiment) falls back to the inventory walk; `useInventory({ runs:
+false })` keeps the paged pages from loading it. `getUiRun` reads one run from
+the live metadata index or the archive by uid.
+
 Tenant onboarding is stock's metacontroller pattern: `apiserver/tenants.py` is a
 DecoratorController sync hook on namespaces labelled
 `pipelines.kubeflow.org/enabled=true`, served on `kfp-apiserver`'s plain port and
