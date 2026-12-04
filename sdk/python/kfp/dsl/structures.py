@@ -14,18 +14,16 @@
 """Definitions for component spec."""
 
 import ast
-import collections
 import dataclasses
 import itertools
+import json
 import re
-import uuid
 from decimal import Decimal
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Tuple, Union
 
 import yaml
 from google.protobuf import json_format
 
-import kfp
 from kfp.dsl import container_component_artifact_channel as artifact_channel
 from kfp.dsl import placeholders, utils
 from kfp.dsl.component_task_config import TaskConfigPassthrough
@@ -375,7 +373,12 @@ class ContainerSpecImplementation:
             image=container_dict['image'],
             command=container_dict.get('command'),
             args=container_dict.get('args'),
-            env=container_dict.get('env'),
+            env={
+                item['name']: item['value']
+                for item in container_dict.get('env', [])
+            }
+            if isinstance(container_dict.get('env'), list)
+            else container_dict.get('env'),
             resources=None,
         )  # can only be set on tasks
 
@@ -512,6 +515,75 @@ class ImporterSpec:
 
 
 @dataclasses.dataclass
+class CapturedGraph:
+    """Validated DSL objects retained for native execution-engine
+    compilation."""
+
+    pipeline: Any
+    outputs: Any
+    config: Any = None
+    pipeline_root: Optional[str] = None
+    display_name: Optional[str] = None
+
+
+# Annotations the native compiler writes and the loader reads back.
+CONTRACT_ANNOTATION = 'pipelines.kubeflow.org/contract'
+PARAMETER_TYPES_ANNOTATION = 'pipelines.kubeflow.org/parameter-types'
+OUTPUT_PARAMETER_TYPES_ANNOTATION = (
+    'pipelines.kubeflow.org/output-parameter-types'
+)
+INPUT_ARTIFACT_TYPES_ANNOTATION = 'pipelines.kubeflow.org/input-artifact-types'
+OUTPUT_ARTIFACT_TYPES_ANNOTATION = (
+    'pipelines.kubeflow.org/output-artifact-types'
+)
+NATIVE_KINDS = ('WorkflowTemplate', 'Workflow')
+# Argo artifacts travel with these companion parameters; the entrypoint's
+# remaining outputs are the component's own.
+ARTIFACT_URI_PREFIX = 'kfp-uri-'
+ARTIFACT_META_PREFIX = 'kfp-meta-'
+TASK_METADATA_OUTPUT = 'kfp-metadata'
+UNTYPED_ARTIFACT = 'system.Artifact@0.0.1'
+
+
+@dataclasses.dataclass
+class NativeTemplate:
+    """A WorkflowTemplate the native compiler wrote, loaded as a component.
+
+    The compiler inlines its templates into the pipeline that uses it, as it
+    compiles a nested Python pipeline, so the manifest is kept whole.
+
+    Attributes:
+        manifest: The WorkflowTemplate (or Workflow) document.
+        output_kinds: The entrypoint's output parameter kinds as compiled
+            (``NullableInteger`` and the like), which consumers decode.
+        display_name: The pipeline's display name, for a top-level recompile.
+    """
+
+    manifest: Dict[str, Any]
+    output_kinds: Dict[str, str]
+    display_name: Optional[str] = None
+
+    @property
+    def spec(self) -> Dict[str, Any]:
+        return self.manifest['spec']
+
+    @property
+    def entrypoint(self) -> Dict[str, Any]:
+        return next(
+            template
+            for template in self.spec['templates']
+            if template['name'] == self.spec['entrypoint']
+        )
+
+    @property
+    def container_template(self) -> Optional[Dict[str, Any]]:
+        """The one pod of a saved component (its scalar-validation wrapper, if
+        any, is a DAG around it); None for a saved pipeline."""
+        containers = [t for t in self.spec['templates'] if 'container' in t]
+        return containers[0] if len(containers) == 1 else None
+
+
+@dataclasses.dataclass
 class Implementation:
     """Implementation definition.
 
@@ -519,12 +591,16 @@ class Implementation:
         container: container implementation details.
         graph: graph implementation details.
         importer: importer implementation details.
+        native: a compiled WorkflowTemplate loaded as a component.
     """
 
     container: Optional[ContainerSpecImplementation] = None
     importer: Optional[ImporterSpec] = None
     # Use type forward reference to skip the type validation in BaseModel.
-    graph: Optional['pipeline_spec_pb2.PipelineSpec'] = None
+    graph: Optional[Union[CapturedGraph, 'pipeline_spec_pb2.PipelineSpec']] = (
+        None
+    )
+    native: Optional[NativeTemplate] = None
 
     @classmethod
     def from_pipeline_spec_dict(
@@ -554,10 +630,9 @@ class Implementation:
             )
             return Implementation(container=container_spec)
         else:
-            pipeline_spec = json_format.ParseDict(
-                pipeline_spec_dict, pipeline_spec_pb2.PipelineSpec()
+            raise ValueError(
+                'Pipeline graph IR is no longer loadable as a component; compile the original Python source to Argo.'
             )
-            return Implementation(graph=pipeline_spec)
 
 
 def check_placeholder_references_valid_io_name(
@@ -739,7 +814,7 @@ class ComponentSpec:
             return None
 
         component_key = utils.sanitize_component_name(raw_name)
-        component_spec_dict = pipeline_spec_dict['components'].get(
+        component_spec_dict = pipeline_spec_dict.get('components', {}).get(
             component_key, pipeline_spec_dict['root']
         )
 
@@ -771,11 +846,161 @@ class ComponentSpec:
         )
 
     @classmethod
+    def from_workflow_template(
+        cls, manifest: Dict[str, Any]
+    ) -> 'ComponentSpec':
+        """Loads a WorkflowTemplate or Workflow the native compiler wrote.
+
+        The interface comes from what the compiler recorded: root parameters
+        and their kinds from ``spec.arguments`` and the ``parameter-types``
+        annotation, outputs from the entrypoint template and its type
+        annotations. Root artifact inputs are not part of it: they are absent
+        at run time (an optional ``None`` default is the only form that
+        compiles), so the compiled entrypoint declares none.
+        """
+        from kfp.dsl.argo_runtime import SCHEMA
+
+        metadata = manifest.get('metadata') or {}
+        annotations = metadata.get('annotations') or {}
+        labels = metadata.get('labels') or {}
+        identity = f'{manifest.get("kind")} ' + repr(
+            metadata.get('name') or metadata.get('generateName') or ''
+        )
+        contract = annotations.get(CONTRACT_ANNOTATION)
+        if contract != SCHEMA:
+            raise ValueError(
+                identity
+                + (
+                    f' was compiled for contract {contract!r}'
+                    if contract
+                    else ' was not compiled by the KFP SDK'
+                )
+                + f'; only {SCHEMA} manifests load as components. '
+                'Compile the pipeline with this SDK.'
+            )
+        spec = manifest.get('spec') or {}
+        entrypoint = next(
+            (
+                template
+                for template in spec.get('templates') or []
+                if template['name'] == spec.get('entrypoint')
+            ),
+            None,
+        )
+        if entrypoint is None:
+            raise ValueError(identity + ' has no entrypoint template.')
+
+        def typed(annotations, key):
+            return json.loads(annotations.get(key) or '{}')
+
+        entry_annotations = (entrypoint.get('metadata') or {}).get(
+            'annotations'
+        ) or {}
+        kinds = typed(annotations, PARAMETER_TYPES_ANNOTATION)
+        arguments = {
+            declaration['name']: declaration
+            for declaration in (spec.get('arguments') or {}).get('parameters')
+            or []
+        }
+        input_artifact_types = typed(
+            entry_annotations, INPUT_ARTIFACT_TYPES_ANNOTATION
+        )
+        declared_inputs = entrypoint.get('inputs') or {}
+        input_artifacts = {
+            artifact['name']
+            for artifact in declared_inputs.get('artifacts') or []
+        }
+        # Walk the entrypoint's parameters so ports keep their declared order:
+        # root parameters come with their arguments, artifacts travel as
+        # URI/metadata parameter pairs (plus the artifact itself unless a list).
+        inputs = {}
+        for parameter in declared_inputs.get('parameters') or []:
+            name = parameter['name']
+            if name.startswith(ARTIFACT_URI_PREFIX):
+                port = name[len(ARTIFACT_URI_PREFIX) :]
+                inputs[port] = InputSpec(
+                    type=input_artifact_types.get(port, UNTYPED_ARTIFACT),
+                    optional='default' in parameter,
+                    is_artifact_list=port not in input_artifacts,
+                )
+            elif name in arguments:
+                declaration = arguments[name]
+                kind = kinds.get(name, 'String')
+                type_ = kind.removeprefix('Nullable')
+                if kind.startswith('Nullable'):
+                    inputs[name] = InputSpec(
+                        type=type_, default=None, optional=True
+                    )
+                elif 'value' in declaration:
+                    value = declaration['value']
+                    inputs[name] = InputSpec(
+                        type=type_,
+                        default=value
+                        if type_ == 'String'
+                        else json.loads(value),
+                        optional=True,
+                    )
+                else:
+                    inputs[name] = InputSpec(type=type_)
+        parameter_kinds = typed(
+            entry_annotations, OUTPUT_PARAMETER_TYPES_ANNOTATION
+        )
+        artifact_types = typed(
+            entry_annotations, OUTPUT_ARTIFACT_TYPES_ANNOTATION
+        )
+        declared = entrypoint.get('outputs') or {}
+        artifacts = {
+            artifact['name'] for artifact in declared.get('artifacts') or []
+        }
+        outputs, output_kinds = {}, {}
+        for parameter in declared.get('parameters') or []:
+            name = parameter['name']
+            if name.startswith(ARTIFACT_URI_PREFIX):
+                port = name[len(ARTIFACT_URI_PREFIX) :]
+                outputs[port] = OutputSpec(
+                    type=artifact_types.get(port, UNTYPED_ARTIFACT),
+                    # A list travels as URIs and metadata only.
+                    is_artifact_list=port not in artifacts,
+                )
+            elif (
+                name.startswith(ARTIFACT_META_PREFIX)
+                or name == TASK_METADATA_OUTPUT
+            ):
+                continue
+            else:
+                kind = parameter_kinds.get(name, 'String')
+                output_kinds[name] = kind
+                outputs[name] = OutputSpec(type=kind.removeprefix('Nullable'))
+
+        return cls(
+            name=labels.get('pipelines.kubeflow.org/pipeline')
+            or metadata.get('name')
+            or metadata.get('generateName', '').rstrip('-')
+            or 'component',
+            implementation=Implementation(
+                native=NativeTemplate(
+                    manifest=manifest,
+                    output_kinds=output_kinds,
+                    display_name=annotations.get(
+                        'pipelines.kubeflow.org/display-name'
+                    )
+                    or None,
+                )
+            ),
+            description=annotations.get('pipelines.kubeflow.org/description')
+            or None,
+            inputs=inputs,
+            outputs=outputs,
+        )
+
+    @classmethod
     def from_yaml_documents(cls, component_yaml: str) -> 'ComponentSpec':
-        """Loads PipelineSpec IR YAML into a ComponentSpec.
+        """Loads component YAML into a ComponentSpec.
 
         Args:
-            component_yaml: PipelineSpec and optionally PlatformSpec YAML documents as a single string.
+            component_yaml: A WorkflowTemplate the native compiler wrote, or
+                PipelineSpec and optionally PlatformSpec YAML documents as a
+                single string.
 
         Returns:
             ComponentSpec: The ComponentSpec object.
@@ -812,13 +1037,23 @@ class ComponentSpec:
             component_yaml
         )
 
-        if (
-            'implementation' in pipeline_spec_dict
-            or pipeline_spec_dict.get('kind') == 'Workflow'
-        ):
+        kind = pipeline_spec_dict.get('kind')
+        if kind in NATIVE_KINDS:
+            if platform_spec_dict:
+                raise ValueError(
+                    f'A {kind} stands alone; remove the second YAML document.'
+                )
+            return cls.from_workflow_template(pipeline_spec_dict)
+        if kind == 'CronWorkflow':
             raise ValueError(
-                'Component YAML must use the PipelineSpec IR format. '
-                'Legacy component definitions and Argo Workflows are not supported. '
+                'A CronWorkflow is a schedule, not a component; compile the '
+                'pipeline as a WorkflowTemplate to load it.'
+            )
+        if 'implementation' in pipeline_spec_dict or kind:
+            raise ValueError(
+                'Component YAML must be a WorkflowTemplate compiled by this SDK '
+                'or a PipelineSpec IR component definition. '
+                'Legacy component definitions and other Argo kinds are not supported. '
                 'Rewrite the component with the v2 SDK, or convert legacy '
                 'container YAML to IR with an older KFP v2 SDK before upgrading.'
             )
@@ -832,133 +1067,34 @@ class ComponentSpec:
         return component_spec
 
     def save_to_component_yaml(self, output_file: str) -> None:
-        """Saves ComponentSpec into IR YAML file.
+        """Save the component as a WorkflowTemplate that loads back with the
+        same interface: the one a loaded component came from, or the one its
+        container compiles to with every input declared."""
+        from pathlib import Path
 
-        Args:
-            output_file: File path to store the component yaml.
-        """
-        from kfp.compiler import pipeline_spec_builder as builder
+        from kfp.compiler.argo_compiler import compile_definition
+        from kfp.compiler.compiler import _ArgoDumper
 
-        pipeline_spec = self.to_pipeline_spec()
-        builder.write_pipeline_spec_to_file(
-            pipeline_spec,
-            None,
-            pipeline_spec_pb2.PlatformSpec(),
-            output_file,
+        target = Path(output_file)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if self.implementation.native is not None:
+            document = self.implementation.native.manifest
+        elif self.implementation.container is not None:
+            document = compile_definition(self)
+        else:
+            raise ValueError(
+                'Only container component definitions can be saved; use Compiler.compile for pipelines.'
+            )
+        target.write_text(
+            yaml.dump(document, Dumper=_ArgoDumper, sort_keys=False)
         )
 
     def to_pipeline_spec(self) -> pipeline_spec_pb2.PipelineSpec:
-        """Creates a pipeline instance and constructs the pipeline spec for a
-        single component.
+        """Return the shared schema representation of a container
+        definition."""
+        from kfp.dsl.component_definition import serialize
 
-        Args:
-            component_spec: The ComponentSpec to convert to PipelineSpec.
-
-        Returns:
-            A PipelineSpec proto representing the compiled component.
-        """
-        # import here to avoid circular module dependency
-        from kfp.compiler import compiler_utils
-        from kfp.compiler import pipeline_spec_builder as builder
-        from kfp.dsl import pipeline_channel, pipeline_task, tasks_group
-
-        args_dict = {}
-        pipeline_inputs = self.inputs or {}
-
-        for arg_name, input_spec in pipeline_inputs.items():
-            args_dict[arg_name] = pipeline_channel.create_pipeline_channel(
-                name=arg_name,
-                channel_type=input_spec.type,
-                is_artifact_list=input_spec.is_artifact_list,
-            )
-
-        task = pipeline_task.PipelineTask(self, args_dict)
-
-        # instead of constructing a pipeline with pipeline_context.Pipeline,
-        # just build the single task group
-        group = tasks_group.TasksGroup(
-            group_type=tasks_group.TasksGroupType.PIPELINE
-        )
-        group.tasks.append(task)
-
-        group.name = uuid.uuid4().hex
-
-        pipeline_name = self.name
-        task_group = group
-
-        pipeline_outputs = {}
-        pipeline_output_spec = self.outputs or {}
-
-        for arg_name, output_spec in pipeline_output_spec.items():
-            pipeline_outputs[arg_name] = (
-                pipeline_channel.create_pipeline_channel(
-                    name=arg_name,
-                    channel_type=output_spec.type,
-                    task_name=task.name,
-                )
-            )
-
-        utils.validate_pipeline_name(pipeline_name)
-
-        pipeline_spec = pipeline_spec_pb2.PipelineSpec()
-        pipeline_spec.pipeline_info.name = pipeline_name
-        pipeline_spec.sdk_version = f'kfp-{kfp.__version__}'
-        # Schema version 2.1.0 is required for kfp-pipeline-spec>0.1.13
-        pipeline_spec.schema_version = '2.1.0'
-
-        # if we decide to surface component outputs to pipeline level,
-        # can just assign the component_spec_proto directly to .root
-        component_spec_proto = (
-            builder._build_component_spec_from_component_spec_structure(self)
-        )
-        pipeline_spec.root.CopyFrom(component_spec_proto)
-
-        builder._build_dag_outputs(
-            component_spec=pipeline_spec.root, dag_outputs=pipeline_outputs
-        )
-
-        deployment_config = pipeline_spec_pb2.PipelineDeploymentConfig()
-        root_group = task_group
-
-        task_name_to_parent_groups, group_name_to_parent_groups = (
-            compiler_utils.get_parent_groups(root_group)
-        )
-
-        def get_inputs(
-            task_group: tasks_group.TasksGroup, task_name_to_parent_groups
-        ):
-            inputs = collections.defaultdict(set)
-            if len(task_group.tasks) != 1:
-                raise ValueError(
-                    f'Error compiling component. Expected one task in task group, got {len(task_group.tasks)}.'
-                )
-            only_task = task_group.tasks[0]
-            if only_task.channel_inputs:
-                for group_name in task_name_to_parent_groups[only_task.name]:
-                    inputs[group_name].add((only_task.channel_inputs[-1], None))
-            return inputs
-
-        inputs = get_inputs(task_group, task_name_to_parent_groups)
-
-        builder.build_spec_by_group(
-            pipeline_spec=pipeline_spec,
-            deployment_config=deployment_config,
-            group=root_group,
-            inputs=inputs,
-            outputs=collections.defaultdict(
-                dict
-            ),  # empty -- no sub-DAG outputs to surface
-            dependencies={},  # no dependencies for single-component pipeline
-            rootgroup_name=root_group.name,
-            task_name_to_parent_groups=task_name_to_parent_groups,
-            group_name_to_parent_groups=group_name_to_parent_groups,
-            name_to_for_loop_group={},  # no for loop in single-component pipeline
-            platform_spec=pipeline_spec_pb2.PlatformSpec(),  # no PlatformSpec single-component pipeline
-            is_compiled_component=True,
-            group_name_to_component_name={},  # no subgroups in single-component pipeline
-        )
-
-        return pipeline_spec
+        return serialize(self)
 
 
 def normalize_time_string(duration: str) -> str:

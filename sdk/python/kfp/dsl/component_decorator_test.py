@@ -111,9 +111,10 @@ class TestComponentDecorator(unittest.TestCase):
                 loaded = structures.ComponentSpec.from_yaml_documents(
                     source.read()
                 )
-            self.assertEqual(
-                loaded.implementation.container.args,
-                produce.component_spec.implementation.container.args,
+            # The saved WorkflowTemplate's container keeps the flag.
+            self.assertIn(
+                '--artifact_preview_schema_only',
+                loaded.implementation.native.entrypoint['container']['args'],
             )
             loaded_component = components.load_component_from_file(path)
 
@@ -121,7 +122,7 @@ class TestComponentDecorator(unittest.TestCase):
             def reloaded_pipeline():
                 loaded_component()
 
-            compiler.Compiler().compile(
+            compiler.Compiler(disable_caching=True).compile(
                 reloaded_pipeline, os.path.join(directory, 'pipeline.yaml')
             )
 
@@ -138,15 +139,17 @@ class TestComponentDecorator(unittest.TestCase):
             path = os.path.join(directory, 'component.yaml')
             produce.component_spec.save_to_component_yaml(path)
             loaded = components.load_component_from_file(path)
-            self.assertEqual(
-                loaded.component_spec.implementation.container.args, args
-            )
+            saved_args = loaded.component_spec.implementation.native.entrypoint[
+                'container'
+            ]['args']
+            self.assertIn('--disable_artifact_previews', saved_args)
+            self.assertNotIn('--artifact_previews', saved_args)
 
             @dsl.pipeline
             def reloaded_pipeline():
                 loaded()
 
-            compiler.Compiler().compile(
+            compiler.Compiler(disable_caching=True).compile(
                 reloaded_pipeline, os.path.join(directory, 'pipeline.yaml')
             )
 
