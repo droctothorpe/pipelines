@@ -56,6 +56,28 @@ const views = [
   ],
 ];
 const token = 'namespace-test-token';
+
+/** Kubernetes label-selector semantics for `=`, `!=`, `in` and `notin`, as Argo applies them. */
+function labelSelected(labels, selector) {
+  for (const requirement of selector
+    .split(/,(?![^()]*\))/)
+    .map((part) => part.trim())
+    .filter(Boolean)) {
+    let match;
+    if ((match = requirement.match(/^(\S+) notin \((.*)\)$/))) {
+      if (match[2].split(',').includes(labels[match[1]])) return false;
+    } else if ((match = requirement.match(/^(\S+) in \((.*)\)$/))) {
+      if (!match[2].split(',').includes(labels[match[1]])) return false;
+    } else if ((match = requirement.match(/^(\S+)!=(.*)$/))) {
+      if (labels[match[1]] === match[2]) return false;
+    } else if ((match = requirement.match(/^(\S+)=(.*)$/))) {
+      if (labels[match[1]] !== match[2]) return false;
+    }
+    // A bare key (`pipelines.kubeflow.org/pipeline`) asks for existence; every fixture run is a pipeline run.
+  }
+  return true;
+}
+
 async function mount(browser, entry, inventory = {}, authMode = 'token') {
   const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
   const errors = [],
@@ -126,8 +148,24 @@ async function mount(browser, entry, inventory = {}, authMode = 'token') {
       );
       assert.ok(url.searchParams.get('fields').includes('items.status.phase'));
       assert.ok(!url.searchParams.get('fields').includes('items.status.nodes'));
+      // Argo selects by label and pages by offset; the UI's run pages rely on both.
+      const selected = (inventory.runs || []).filter((run) =>
+        labelSelected(
+          run.metadata.labels || {},
+          url.searchParams.get('listOptions.labelSelector') || '',
+        ),
+      );
+      const offset = Number(url.searchParams.get('listOptions.continue') || 0);
+      const limit = Number(url.searchParams.get('listOptions.limit') || 0) || selected.length;
+      const pageItems = selected.slice(offset, offset + limit);
       body = {
-        items: (inventory.runs || []).map((run) => ({
+        metadata: {
+          remainingItemCount: Math.max(selected.length - offset - pageItems.length, 0),
+          ...(offset + pageItems.length < selected.length
+            ? { continue: String(offset + pageItems.length) }
+            : {}),
+        },
+        items: pageItems.map((run) => ({
           metadata: { resourceVersion: '1', ...run.metadata },
           spec: { shutdown: run.spec?.shutdown },
           status: {
@@ -479,7 +517,8 @@ test(
             };
             return json(schedule);
           }
-          const root = '/kubernetes/apis/pipelines.kubeflow.org/v1alpha1/namespaces/team/experiments';
+          const root =
+            '/kubernetes/apis/pipelines.kubeflow.org/v1alpha1/namespaces/team/experiments';
           if (path === root) return json({ items: [...experiments.values()] });
           if (path.startsWith(root + '/')) {
             const name = decodeURIComponent(path.slice(root.length + 1));
