@@ -253,9 +253,17 @@ ARGO_UI_URL="http://127.0.0.1:$gateway_port/pipeline" ARGO_NAMESPACE="$profile" 
   node --test frontend/e2e/multi-user.test.mjs
 # Bypassing the gateway from inside the cluster with a forged header: the UI's
 # sidecar admits only the ingress gateway's identity.
-forged=$(kubectl --context "$context" -n "$profile" run forged-header --rm -i --restart=Never --quiet \
+# Detached, then read by container name: an attached run can fall back to log
+# streaming and print the status code twice.
+kubectl --context "$context" -n "$profile" run forged-header --restart=Never --quiet \
   --image=curlimages/curl:8.14.1 -- -s -o /dev/null -w '%{http_code}' -H "kubeflow-userid: $owner" \
-  "http://kfp-argo-ui.$namespace.svc.cluster.local/argo/api/v1/workflows/$profile" || true)
+  "http://kfp-argo-ui.$namespace.svc.cluster.local/argo/api/v1/workflows/$profile"
+for _ in $(seq 1 90); do
+  if [[ -n "$(kubectl --context "$context" -n "$profile" get pod forged-header -o jsonpath='{.status.containerStatuses[?(@.name=="forged-header")].state.terminated.reason}' 2>/dev/null)" ]]; then break; fi
+  sleep 2
+done
+forged=$(kubectl --context "$context" -n "$profile" logs forged-header -c forged-header)
+kubectl --context "$context" -n "$profile" delete pod forged-header --wait=false >/dev/null
 echo "forged header from inside the cluster: HTTP $forged"
 [[ "$forged" == "403" ]]
 fi
