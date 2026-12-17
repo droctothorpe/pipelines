@@ -1393,31 +1393,17 @@ class SyncMasterStepTest(QualifiedPublicationTest):
             )
             input_mock.assert_not_called()
 
-    def _sync_sdk_files(self, include_sdk: bool) -> tuple[str, str, str]:
+    def _sync_sdk_version(self, include_sdk: bool) -> tuple[str, str]:
         """Sync 3.2.0 over a 3.1.0 checkout.
 
-        Returns version.py as the version bump container saw it, then
-        version.py and versions.json as they were committed.
+        Returns version.py as the version bump container saw it, then as
+        it was committed.
         """
         with TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
             version_file = root / 'sdk/python/kfp/version.py'
             version_file.parent.mkdir(parents=True)
             version_file.write_text("__version__ = '3.1.0'\n")
-            docs_versions = root / 'docs/sdk/versions.json'
-            docs_versions.parent.mkdir(parents=True)
-            docs_versions.write_text(
-                json.dumps(
-                    [
-                        {
-                            'version': 'https://kubeflow-pipelines.readthedocs.io/en/sdk-3.1.0/',
-                            'title': '3.1.0',
-                            'aliases': ['stable', 'latest'],
-                        }
-                    ],
-                    indent=4,
-                )
-            )
             state = core.ReleaseState(root / 'state.json')
             state.answers['skip_local_review'] = True
             seen_by_bump = []
@@ -1453,35 +1439,19 @@ class SyncMasterStepTest(QualifiedPublicationTest):
                 steps.step_sync_master(context)
 
             self.assertEqual(len(seen_by_bump), 1)
-            return (
-                seen_by_bump[0],
-                version_file.read_text(),
-                docs_versions.read_text(),
-            )
+            return seen_by_bump[0], version_file.read_text()
 
     def test_sync_master_updates_sdk_version_before_generating_clients(self):
-        seen_by_bump, version, docs_versions = self._sync_sdk_files(
-            include_sdk=True
-        )
+        seen_by_bump, version = self._sync_sdk_version(include_sdk=True)
 
         self.assertEqual(version, "__version__ = '3.2.0'\n")
         # The bump stamps the Python API client with the version in version.py.
         self.assertEqual(seen_by_bump, "__version__ = '3.2.0'\n")
-        self.assertEqual(
-            [
-                (entry['title'], entry['aliases'])
-                for entry in json.loads(docs_versions)
-            ],
-            [('3.2.0', ['stable', 'latest']), ('3.1.0', [])],
-        )
 
     def test_sync_master_keeps_sdk_version_for_backend_only_release(self):
-        _, version, docs_versions = self._sync_sdk_files(include_sdk=False)
+        _, version = self._sync_sdk_version(include_sdk=False)
 
         self.assertEqual(version, "__version__ = '3.1.0'\n")
-        self.assertEqual(
-            [entry['title'] for entry in json.loads(docs_versions)], ['3.1.0']
-        )
 
 
 class PrepareReleaseBranchStepTest(unittest.TestCase):

@@ -1290,13 +1290,12 @@ def _refresh_uv_release_packages(
 
 
 def _set_sdk_version(root: Path, version: str) -> None:
-    """Set the SDK package version and list it in the SDK docs version menu."""
+    """Set the SDK package version."""
     _replace(
         root / 'sdk/python/kfp/version.py',
         r"__version__\s*=\s*['\"]([^'\"]+)['\"]",
         f"__version__ = '{version}'",
     )
-    _update_sdk_docs_versions(root / 'docs/sdk/versions.json', version)
 
 
 def _update_sdk_version_files(
@@ -1360,6 +1359,7 @@ def _update_sdk_version_files(
                 r'kfp>=[^,\n]+,<\d+',
                 f'kfp>={metadata.tag},<{next_major}',
             )
+        _update_sdk_docs_versions(root / 'docs/sdk/versions.json', metadata.tag)
         if not consolidated:
             _update_kfp_kubernetes_docs_versions(
                 root / 'kubernetes_platform/python/docs/conf.py', metadata.tag
