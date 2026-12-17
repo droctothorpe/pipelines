@@ -1,16 +1,11 @@
 [
     {
-      "version": "https://kubeflow-pipelines.readthedocs.io/en/sdk-2.18.0/",
-      "title": "2.18.0",
-      "aliases": [
-        "stable",
-        "latest"
-      ]
-    },
-    {
         "version": "https://kubeflow-pipelines.readthedocs.io/en/sdk-2.15.2/",
         "title": "2.15.2",
-        "aliases": []
+        "aliases": [
+            "stable",
+            "latest"
+        ]
     },
     {
         "version": "https://kubeflow-pipelines.readthedocs.io/en/sdk-2.15.1/",
